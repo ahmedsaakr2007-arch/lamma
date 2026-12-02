@@ -233,8 +233,12 @@ class LammaApi {
     if (memberRows.isEmpty) return const [];
     final ids = memberRows.map((r) => r['conversation_id'] as String).toList();
 
-    final convRows = await _db.from('conversations').select().inFilter('id', ids);
-    final allMembers = await _db.from('conversation_members').select().inFilter('conversation_id', ids);
+    final both = await Future.wait([
+      _db.from('conversations').select().inFilter('id', ids),
+      _db.from('conversation_members').select().inFilter('conversation_id', ids),
+    ]);
+    final convRows = both[0];
+    final allMembers = both[1];
     final profileIds = allMembers.map((r) => r['user_id'] as String).toSet().toList();
     final profiles = profileIds.isEmpty
         ? <Map<String, dynamic>>[]
@@ -260,21 +264,13 @@ class LammaApi {
 
   /// Last message and unread count for one chat. Called for the visible list.
   Future<void> hydrateChat(Chat chat, String myId) async {
-    final rows = await _db
-        .from('messages')
-        .select()
-        .eq('conversation_id', chat.id)
-        .order('id', ascending: false)
-        .limit(1);
-    if (rows.isNotEmpty) chat.last = ChatMessage.fromMap(rows.first);
     final lastRead = chat.mine?.lastRead ?? 0;
-    final unread = await _db
-        .from('messages')
-        .select('id')
-        .eq('conversation_id', chat.id)
-        .gt('id', lastRead)
-        .neq('sender_id', myId);
-    chat.unread = unread.length;
+    final results = await Future.wait([
+      _db.from('messages').select().eq('conversation_id', chat.id).order('id', ascending: false).limit(1),
+      _db.from('messages').select('id').eq('conversation_id', chat.id).gt('id', lastRead).neq('sender_id', myId),
+    ]);
+    if (results[0].isNotEmpty) chat.last = ChatMessage.fromMap(results[0].first);
+    chat.unread = results[1].length;
   }
 
   /// Last-read message id for every member of one conversation.
