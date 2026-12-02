@@ -1,0 +1,7 @@
+digraph G {
+  rankdir=TB; node [shape=box, style="rounded,filled", fillcolor="#FFF3EA", color="#9B1B4B", fontname="Helvetica"];
+  a [label="User types a message"]; b [label="Online?" shape=diamond];
+  c [label="Insert row in messages\n(RLS: sender is a member)"]; d [label="Shown as pending with a clock\nretry every 3 seconds"];
+  e [label="Realtime pushes the row\nto every member's open chat"]; f [label="Reader opens chat:\nread receipt written"];
+  a -> b; b -> c [label="yes"]; b -> d [label="no"]; d -> b [label="connection back"]; c -> e -> f;
+}
