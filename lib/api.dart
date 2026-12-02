@@ -55,7 +55,7 @@ class Profile {
         name: (m['display_name'] as String?) ?? '',
         avatarUrl: m['avatar_url'] as String?,
         statusText: m['status_text'] as String?,
-        lastSeenAt: m['last_seen_at'] == null ? null : DateTime.tryParse(m['last_seen_at'] as String),
+        lastSeenAt: m['last_seen_at'] == null ? null : DateTime.tryParse(m['last_seen_at'] as String)?.toLocal(),
       );
 }
 
@@ -275,6 +275,12 @@ class LammaApi {
         .gt('id', lastRead)
         .neq('sender_id', myId);
     chat.unread = unread.length;
+  }
+
+  /// Last-read message id for every member of one conversation.
+  Future<Map<String, int>> memberReads(String conversationId) async {
+    final rows = await _db.from('conversation_members').select('user_id,last_read_message_id').eq('conversation_id', conversationId);
+    return {for (final r in rows) r['user_id'] as String: (r['last_read_message_id'] as int?) ?? 0};
   }
 
   Future<String> openDirectWith(Profile other) async {

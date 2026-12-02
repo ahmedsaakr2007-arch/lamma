@@ -143,7 +143,16 @@ class _LammaAppState extends State<LammaApp> {
             theme: buildTheme(state.palette, Brightness.light),
             darkTheme: buildTheme(state.palette, Brightness.dark),
             themeMode: state.themeMode,
-            builder: (context, child) => StringsScope(strings: strings, child: child ?? const SizedBox.shrink()),
+            builder: (context, child) => StringsScope(
+              strings: strings,
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 720),
+                  child: child ?? const SizedBox.shrink(),
+                ),
+              ),
+            ),
             home: !state.ready
                 ? const Scaffold(body: Center(child: CircularProgressIndicator()))
                 : state.me == null
@@ -201,6 +210,10 @@ class _AuthScreenState extends State<AuthScreen> {
         await state.api.updateProfile(name: _name.text.trim().isEmpty ? _phone.text : _name.text.trim());
         await state.refreshProfile();
       }
+      FocusManager.instance.primaryFocus?.unfocus();
+      _phone.clear();
+      _name.clear();
+      _password.clear();
     } catch (e) {
       setState(() => _error = strings('wrongCredentials'));
     } finally {
@@ -453,11 +466,21 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (created != true || name.text.trim().isEmpty) return;
     final ids = <String>[];
+    final unknown = <String>[];
     for (final raw in numbers.text.split(RegExp(r'[,،\n ]'))) {
       final value = raw.trim();
       if (value.isEmpty) continue;
       final profile = await state.api.findByPhone(value);
-      if (profile != null && profile.id != state.api.userId) ids.add(profile.id);
+      if (profile == null) {
+        unknown.add(normalisePhone(value));
+      } else if (profile.id != state.api.userId) {
+        ids.add(profile.id);
+      }
+    }
+    if (unknown.isNotEmpty && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(strings('notRegistered', {'numbers': unknown.join(' , ')}))),
+      );
     }
     final id = await state.api.createGroup(name.text.trim(), ids);
     if (!mounted) return;
@@ -615,6 +638,12 @@ class _ChatScreenState extends State<ChatScreen> {
   StreamSubscription? _sub;
   bool _sentTyping = false;
   final List<String> _pending = [];
+  Map<String, int> _reads = {};
+  bool _isGroup = false;
+  bool _pinned = false;
+  bool _muted = false;
+  final ScrollController _scroll = ScrollController();
+  int _lastCount = 0;
   Timer? _flush;
 
   @override
@@ -629,7 +658,18 @@ class _ChatScreenState extends State<ChatScreen> {
         final api = AppScope.of(context).api;
         await api.touchLastSeen();
         final typing = await api.typingUsers(widget.conversationId);
-        if (mounted) setState(() => _typing = typing);
+        final reads = await api.memberReads(widget.conversationId);
+        final fresh = <String, Profile>{};
+        for (final id in _people.keys) {
+          fresh[id] = await api.profileById(id);
+        }
+        if (mounted) {
+          setState(() {
+            _typing = typing;
+            _reads = reads;
+            if (fresh.isNotEmpty) _people = fresh;
+          });
+        }
       } catch (_) {}
     });
   }
@@ -639,6 +679,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _typingTimer?.cancel();
     _presence?.cancel();
     _flush?.cancel();
+    _scroll.dispose();
     _sub?.cancel();
     AppScope.of(context).api.setTyping(widget.conversationId, false);
     super.dispose();
@@ -670,6 +711,7 @@ class _ChatScreenState extends State<ChatScreen> {
         people[id] = chat.members[id] ?? await api.profileById(id);
       }
     }
+    final reads = await api.memberReads(widget.conversationId);
     if (!mounted) return;
     setState(() {
       _messages = messages;
@@ -677,6 +719,10 @@ class _ChatScreenState extends State<ChatScreen> {
       _people = people;
       _loading = false;
       _me = me;
+      _reads = reads;
+      _isGroup = chat?.isGroup ?? false;
+      _pinned = chat?.mine?.pinned ?? false;
+      _muted = chat?.mine?.muted ?? false;
     });
     if (messages.isNotEmpty) await api.markRead(widget.conversationId, messages.last.id);
   }
@@ -745,15 +791,19 @@ class _ChatScreenState extends State<ChatScreen> {
         setState(() => _searching = !_searching);
       case 'pin':
         await state.api.setMemberFlags(widget.conversationId, pinned: true);
+        if (mounted) setState(() => _pinned = true);
         _snack(strings('pin'));
       case 'unpin':
         await state.api.setMemberFlags(widget.conversationId, pinned: false);
+        if (mounted) setState(() => _pinned = false);
         _snack(strings('unpin'));
       case 'mute':
         await state.api.setMemberFlags(widget.conversationId, muted: true);
+        if (mounted) setState(() => _muted = true);
         _snack(strings('mute'));
       case 'unmute':
         await state.api.setMemberFlags(widget.conversationId, muted: false);
+        if (mounted) setState(() => _muted = false);
         _snack(strings('unmute'));
       case 'archive':
         await state.api.setMemberFlags(widget.conversationId, archived: true);
@@ -774,6 +824,13 @@ class _ChatScreenState extends State<ChatScreen> {
     final strings = state.strings;
     final palette = state.palette;
     final brightness = Theme.of(context).brightness;
+    final total = _messages.length + _pending.length;
+    if (total != _lastCount) {
+      _lastCount = total;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      });
+    }
     final shown = _messages
         .where((m) => !_hidden.contains(m.id))
         .where((m) => _query.isEmpty || m.body.toLowerCase().contains(_query.toLowerCase()))
@@ -787,6 +844,8 @@ class _ChatScreenState extends State<ChatScreen> {
             Text(widget.title),
             if (_typing.isNotEmpty)
               Text(strings('typing'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w400))
+            else if (_isGroup)
+              Text(strings('memberCount', {'n': '${_people.length}'}), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w400))
             else
               Builder(builder: (context) {
                 final other = _people.entries.where((e) => e.key != _me).map((e) => e.value).firstOrNull;
@@ -804,10 +863,8 @@ class _ChatScreenState extends State<ChatScreen> {
           PopupMenuButton<String>(
             onSelected: _menu,
             itemBuilder: (context) => [
-              PopupMenuItem(value: 'pin', child: Text(strings('pin'))),
-              PopupMenuItem(value: 'unpin', child: Text(strings('unpin'))),
-              PopupMenuItem(value: 'mute', child: Text(strings('mute'))),
-              PopupMenuItem(value: 'unmute', child: Text(strings('unmute'))),
+              PopupMenuItem(value: _pinned ? 'unpin' : 'pin', child: Text(strings(_pinned ? 'unpin' : 'pin'))),
+              PopupMenuItem(value: _muted ? 'unmute' : 'mute', child: Text(strings(_muted ? 'unmute' : 'mute'))),
               PopupMenuItem(value: 'archive', child: Text(strings('archive'))),
             ],
           ),
@@ -834,7 +891,8 @@ class _ChatScreenState extends State<ChatScreen> {
                 : (shown.isEmpty && _pending.isEmpty)
                     ? Center(child: Text(_query.isEmpty ? '' : strings('noResults')))
                     : ListView.builder(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                        controller: _scroll,
+                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 28),
                         itemCount: shown.length + _pending.length,
                         itemBuilder: (context, index) {
                           if (index >= shown.length) {
@@ -939,6 +997,7 @@ class _ChatScreenState extends State<ChatScreen> {
             Text(sender.name, style: TextStyle(fontSize: 12, color: palette.seed, fontWeight: FontWeight.w700)),
           Text(
             m.deletedForAll ? '—' : m.body,
+            textDirection: directionOf(m.body),
             style: TextStyle(color: fg, fontSize: 16),
           ),
           const SizedBox(height: 2),
@@ -948,7 +1007,15 @@ class _ChatScreenState extends State<ChatScreen> {
               Text(_time(m.createdAt), style: TextStyle(color: fg.withValues(alpha: 0.7), fontSize: 11)),
               if (mine) ...[
                 const SizedBox(width: 4),
-                Icon(Icons.done_all, size: 14, color: fg.withValues(alpha: 0.9)),
+                Builder(builder: (context) {
+                  final others = _people.keys.where((id) => id != _me);
+                  final read = others.isNotEmpty && others.every((id) => (_reads[id] ?? 0) >= m.id);
+                  return Icon(
+                    read ? Icons.done_all : Icons.done,
+                    size: 14,
+                    color: read ? const Color(0xFF7FE0FF) : fg.withValues(alpha: 0.7),
+                  );
+                }),
               ],
             ],
           ),
@@ -978,7 +1045,7 @@ class SettingsScreen extends StatelessWidget {
               child: Text((state.me?.name ?? '?').characters.first, style: const TextStyle(color: Colors.white)),
             ),
             title: Text(state.me?.name ?? ''),
-            subtitle: Text('${state.me?.phone ?? ''}\n${state.me?.statusText ?? ''}'),
+            subtitle: Text('\u200E${state.me?.phone ?? ''}\u200E\n${state.me?.statusText ?? ''}'),
             isThreeLine: true,
           ),
           const Divider(),
@@ -1041,4 +1108,15 @@ class SettingsScreen extends StatelessWidget {
       ),
     );
   }
+}
+
+
+/// Direction of a message from its first letter, so an English message in an
+/// Arabic app reads left to right and the other way round.
+TextDirection directionOf(String text) {
+  for (final rune in text.runes) {
+    if ((rune >= 0x0590 && rune <= 0x08FF) || (rune >= 0xFB1D && rune <= 0xFEFF)) return TextDirection.rtl;
+    if ((rune >= 0x41 && rune <= 0x5A) || (rune >= 0x61 && rune <= 0x7A)) return TextDirection.ltr;
+  }
+  return TextDirection.rtl;
 }
