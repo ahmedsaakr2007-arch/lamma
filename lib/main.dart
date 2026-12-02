@@ -333,13 +333,22 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _load();
     _refresh = Timer.periodic(const Duration(seconds: 15), (_) => _load());
+    var firstEvent = true;
     final me = AppScope.of(context).api.userId;
     if (me != null) {
       // Any new message in any conversation I belong to refreshes the list.
       _sub = sb
           .from('messages')
           .stream(primaryKey: ['id'])
-          .listen((_) => _load())
+          .listen((_) {
+            // The stream replays current rows on subscribe; that first event
+            // would only repeat the load that is already running.
+            if (firstEvent) {
+              firstEvent = false;
+              return;
+            }
+            _load();
+          })
         ..onError((_) {});
     }
   }
@@ -351,7 +360,19 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  bool _loadingNow = false;
+
   Future<void> _load() async {
+    if (_loadingNow) return;
+    _loadingNow = true;
+    try {
+      await _loadOnce();
+    } finally {
+      _loadingNow = false;
+    }
+  }
+
+  Future<void> _loadOnce() async {
     final state = AppScope.of(context);
     final me = state.api.userId;
     if (me == null) return;
