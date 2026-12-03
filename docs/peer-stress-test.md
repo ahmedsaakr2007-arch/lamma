@@ -4,33 +4,7 @@ Prepared for an independent multi-account test of https://lamma-chat-3ny.pages.d
 
 ## Accounts
 
-Every account signs in with the phone number as typed and the password `lamma1234`.
-Numbers are typed at sign-up, not SMS-verified - that is the product's design and the app says so.
-
-Main accounts:
-
-| phone | name | note |
-| --- | --- | --- |
-| +201111111111 | سارة | admin of the 52-member group, owns the seeded media |
-| +201222222222 | يوسف | member |
-| +201333333333 | منى | member |
-
-Ten tester accounts:
-
-| phone | name |
-| --- | --- |
-| +201444444401 | خالد |
-| +201444444402 | نور |
-| +201444444403 | عمر |
-| +201444444404 | هالة |
-| +201444444405 | طارق |
-| +201444444406 | سلمى |
-| +201444444407 | ياسين |
-| +201444444408 | ليلى |
-| +201444444409 | حسن |
-| +201444444410 | دينا |
-
-Forty filler accounts for group size: `+201555555501` to `+201555555540`, names `عضو 1` to `عضو 40`, same password.
+Create your own accounts - sign up with any phone number and your own password. Numbers are typed at sign-up, not SMS-verified - that is the product's design and the app says so.
 
 ## Group for large-group and admin checks
 

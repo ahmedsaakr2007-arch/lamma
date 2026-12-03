@@ -3,7 +3,6 @@
 A WhatsApp-style chat app for a class of friends, with eight games played inside the conversation. Arabic first with full right-to-left layout, English second. One Flutter codebase builds the Android app and the web app. Messages travel between different phones through a hosted Supabase project (free plan).
 
 Live web app: https://lamma-chat-3ny.pages.dev
-Demo accounts (phone number, password `lamma1234`): +201111111111 سارة, +201222222222 يوسف, +201333333333 منى.
 
 ## Important: numbers are typed, not verified
 
@@ -63,7 +62,7 @@ flutter build web --release
 flutter build apk --release --target-platform android-arm64
 ```
 
-On the web build, `?phone=%2B201111111111&password=lamma1234` signs in directly and `&open=1` opens the first chat (used by the screenshot tests; the phone build ignores them).
+On the web build, `?phone=%2B201111111111&password=YOUR_PASSWORD` signs in directly and `&open=1` opens the first chat (used by the screenshot tests; the phone build ignores them).
 
 To use your own backend: create a free Supabase project, run `supabase/schema.sql` in its SQL editor, turn off email confirmation (Auth settings), and put your project URL and anon key in `lib/api.dart`. The anon key is a public client key by design; the service key is never in this repository.
 
