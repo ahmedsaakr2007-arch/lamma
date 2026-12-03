@@ -102,7 +102,7 @@ class _LammaAppState extends State<LammaApp> {
   @override
   void initState() {
     super.initState();
-    state.boot().then((_) => _autoSignInForDemo());
+    state.boot();
 
 
     sb.auth.onAuthStateChange.listen((AuthState change) {
@@ -112,20 +112,6 @@ class _LammaAppState extends State<LammaApp> {
         state.refreshProfile();
       }
     });
-  }
-
-  /// Web only: ?phone=...&password=... signs in straight away. Used by the
-  /// screenshot and smoke-test runs; the phone build never reads it.
-  Future<void> _autoSignInForDemo() async {
-    if (!kIsWeb) return;
-    final params = Uri.base.queryParameters;
-    final phone = params['phone'];
-    final password = params['password'];
-    if (phone == null || password == null) return;
-    try {
-      await state.api.signIn(phone: phone, password: password);
-      await state.refreshProfile();
-    } catch (_) {}
   }
 
   @override

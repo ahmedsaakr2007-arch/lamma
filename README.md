@@ -3,6 +3,7 @@
 A WhatsApp-style chat app for a class of friends, with eight games played inside the conversation. Arabic first with full right-to-left layout, English second. One Flutter codebase builds the Android app and the web app. Messages travel between different phones through a hosted Supabase project (free plan).
 
 Live web app: https://lamma-chat-3ny.pages.dev
+There are no published demo accounts: create your own on the sign-up screen with any phone number and a password of six characters or more.
 
 ## Important: numbers are typed, not verified
 
@@ -47,7 +48,9 @@ Eight games sit inside any chat. Open the games button next to the message box, 
 | ارسم وخمن | one draws on a grid, the other guesses what it is |
 | الكلمة الممنوعة | one picks three clue words out of eight, the other guesses the secret word from six; picking the trap word loses |
 
-Every move is a row in `game_moves` with a small jsonb payload. Each phone rebuilds the game state from those rows in `lib/game.dart`, so a game does not need both phones awake at the same moment, and the same code serves the Android app and the web build.
+Every move is a row in `game_moves` with a small jsonb payload, and the shared game state sits in the `games` row, so a game does not need both phones awake at the same moment and the same code serves the Android app and the web build.
+
+The three guessing games (خمن الكلمة, ارسم وخمن, الكلمة الممنوعة) keep their answer out of that shared row. The answer lives in `game_secrets`, a table only the player who set it can read, and a guess is sent to the `game_guess` function on the server, which compares it and writes the new public state. So the person guessing never receives the answer in their phone's data, only the result.
 
 Drawing and the forbidden word are tap-only: the drawing board takes taps on a grid rather than free strokes, and the clue words are tapped rather than typed. Typing free text on a phone was slow and messy in testing. Changing either to typed input is a small change.
 
@@ -62,13 +65,13 @@ flutter build web --release
 flutter build apk --release --target-platform android-arm64
 ```
 
-On the web build, `?phone=%2B201111111111&password=YOUR_PASSWORD` signs in directly and `&open=1` opens the first chat (used by the screenshot tests; the phone build ignores them).
+On the web build, `?phone=%2B201111111111&password=YOUR-PASSWORD` fills in the normal sign-in and signs in, and `&open=1` opens the first chat (the screenshot tests use it; the phone build ignores both). It is the same sign-in as the form, with the fields taken from the address.
 
 To use your own backend: create a free Supabase project, run `supabase/schema.sql` in its SQL editor, turn off email confirmation (Auth settings), and put your project URL and anon key in `lib/api.dart`. The anon key is a public client key by design; the service key is never in this repository.
 
 ## Tests
 
-- `flutter test` runs 53 unit tests: phone-number normalisation, login email, the rules of all eight games (including that every word in the word bank can be typed on the letter board), and the Arabic/English strings.
+- `flutter test` runs 57 unit tests: phone-number normalisation, login email, the rules of all eight games (including that every word in the word bank can be typed on the letter board), and the Arabic/English strings.
 - `python3 test/server_e2e.py` signs up three throw-away accounts and checks 25 rules against the real server: direct chat send and read, non-members cannot read or send, nobody can send as someone else, a 3-member group where everyone sees everyone's messages, nobody can rewrite or move someone else's message, and storage folders that only members can use.
 - `flutter analyze` reports no errors or warnings (some deprecation notes from newer Flutter versions remain).
 

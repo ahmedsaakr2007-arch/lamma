@@ -5,14 +5,19 @@ digraph games {
 
   open   [label="Games button next to\nthe message box"];
   sheet  [label="Pick one of the eight games", fillcolor="#fbe3ea"];
-  row    [label="games row\n(kind, players, state)"];
+  row    [label="games row\n(kind, players, public state)"];
+  secret [label="game_secrets row\nonly the setter can read", fillcolor="#eef7f8", color="#0e7490"];
+  guess  [label="game_guess() on the server\nchecks the guess, never sends the answer"];
   moves  [label="game_moves rows\n(one jsonb payload per move)"];
-  rt     [label="Supabase Realtime\npushes the new move"];
-  state  [label="lib/game.dart computes\nthe state from the moves"];
+  rt     [label="Supabase Realtime\npushes the new row"];
+  state  [label="lib/game.dart turns the row\ninto what the card draws"];
   card   [label="GameCard renders\nthat state on both phones"];
   result [label="Result line with a real name\nand the score, pinned left to right"];
 
   open -> sheet -> row -> moves -> rt -> state -> card;
+  row -> secret [label="guessing games: the answer goes here"];
+  card -> guess [label="a guess is sent, not checked on the phone", color="#0e7490"];
+  guess -> row [label="the new public state", color="#0e7490"];
   card -> moves [label="next move"];
   card -> result [label="game over"];
 }

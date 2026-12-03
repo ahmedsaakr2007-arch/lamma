@@ -237,7 +237,11 @@ create policy games_read on public.games for select to authenticated using (publ
 drop policy if exists games_insert on public.games;
 create policy games_insert on public.games for insert to authenticated with check (created_by = auth.uid() and public.is_member(conversation_id));
 drop policy if exists games_update on public.games;
-create policy games_update on public.games for update to authenticated using (public.is_member(conversation_id));
+create policy games_update on public.games for update to authenticated
+using (
+  public.is_member(conversation_id)
+  and coalesce(state->'players', '[]'::jsonb) ? auth.uid()::text
+);
 
 drop policy if exists moves_read on public.game_moves;
 create policy moves_read on public.game_moves for select to authenticated using (

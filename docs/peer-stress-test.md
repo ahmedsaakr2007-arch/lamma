@@ -4,18 +4,20 @@ Prepared for an independent multi-account test of https://lamma-chat-3ny.pages.d
 
 ## Accounts
 
-Create your own accounts - sign up with any phone number and your own password. Numbers are typed at sign-up, not SMS-verified - that is the product's design and the app says so.
+Create your own on the sign-up screen: any phone number as typed, plus a password of six characters or more.
+Numbers are typed at sign-up, not SMS-verified - that is the product's design and the app says so.
+Two or three accounts are enough for most of the list; more help with the group checks.
 
 ## Group for large-group and admin checks
 
-"اختبار ٥٠" - 52 members, سارة is the only admin, everyone else is a member.
-The peer joins it by signing in as any account above; the group appears in that account's chat list.
+The app has a 52-member group ("اختبار ٥٠") with one admin. To be added to it, ask Ahmed's side and give them the number you signed up with.
+With your own accounts you can also create your own group and check the same rights there.
 
 ## Seeded chats with media
 
 | chat | what is in it |
 | --- | --- |
-| سارة and يوسف | photo, video (testvideo.mp4), text file, voice note, stickers, an emoji message |
+| the demo owner and a friend | photo, video (testvideo.mp4), text file, voice note, stickers, an emoji message |
 | سارة and خالد | photo and video |
 | سارة and نور | photo and video |
 | group "أصحاب المدرسة" | voice note, photo |
