@@ -429,7 +429,7 @@ begin
     if position(v_letter in v_word) > 0 then
       v_found := v_found || to_jsonb(v_letter);
       v_over := not exists (
-        select 1 from unnest(string_to_array(v_word, '')) as c
+        select 1 from regexp_split_to_table(v_word, '') as c
         where c <> ' ' and not v_found ? c
       );
       v_state := st || jsonb_build_object('found', v_found, 'over', v_over,
@@ -544,24 +544,34 @@ revoke execute on function public.is_admin(uuid) from public, anon;
 grant execute on function public.is_member(uuid) to authenticated;
 grant execute on function public.is_admin(uuid) to authenticated;
 
--- 5. A game whose state says it is over is always closed, whoever wrote the state.
-create or replace function public.close_finished_game() returns trigger
+-- 5. A game whose state says it is over is always closed, whoever wrote the state,
+--    except a game a player deliberately closed (the app writes over=true,
+--    abandoned=true for that), which keeps status abandoned.
+create or replace function public.games_status_guard() returns trigger
 language plpgsql as $$
 begin
-  if coalesce((new.state->>'over')::boolean, false) and new.status = 'open' then
-    new.status := 'finished';
+  if coalesce((new.state->>'over')::boolean, false) then
+    if coalesce((new.state->>'abandoned')::boolean, false) then
+      -- a deliberately closed game is never left open
+      if new.status = 'open' then new.status := 'abandoned'; end if;
+    else
+      new.status := 'finished';
+    end if;
   end if;
   return new;
 end $$;
 drop trigger if exists games_close_finished on public.games;
-create trigger games_close_finished before update on public.games
-for each row execute function public.close_finished_game();
+drop trigger if exists games_status_guard on public.games;
+create trigger games_status_guard before insert or update on public.games
+for each row execute function public.games_status_guard();
 
 -- 6. Length caps on the other free-text and json columns (NOT VALID: old rows are left alone).
 alter table public.profiles drop constraint if exists profiles_len;
 alter table public.profiles add constraint profiles_len check (
-  char_length(display_name) <= 60 and char_length(coalesce(status_text, '')) <= 200
-  and char_length(phone_e164) <= 20 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
+  (display_name is null or char_length(display_name) <= 60)
+  and (status_text is null or char_length(status_text) <= 140)
+  and (phone_e164 is null or char_length(phone_e164) <= 20)
+  and (avatar_url is null or char_length(avatar_url) <= 500)) not valid;
 alter table public.conversations drop constraint if exists conversations_len;
 alter table public.conversations add constraint conversations_len check (
   char_length(coalesce(title, '')) <= 80 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
@@ -569,10 +579,13 @@ alter table public.reactions drop constraint if exists reactions_emoji_len;
 alter table public.reactions add constraint reactions_emoji_len check (char_length(emoji) <= 16) not valid;
 alter table public.messages drop constraint if exists messages_media_len;
 alter table public.messages add constraint messages_media_len check (
-  char_length(coalesce(media_path, '')) <= 500 and char_length(coalesce(media_mime, '')) <= 100) not valid;
+  (media_path is null or char_length(media_path) <= 300)
+  and (media_mime is null or char_length(media_mime) <= 100)) not valid;
 alter table public.games drop constraint if exists games_state_len;
-alter table public.games add constraint games_state_len check (octet_length(state::text) <= 100000) not valid;
+alter table public.games add constraint games_state_len check (pg_column_size(state) <= 65536) not valid;
 alter table public.game_moves drop constraint if exists game_moves_size;
-alter table public.game_moves add constraint game_moves_size check (octet_length(payload::text) <= 5000) not valid;
+alter table public.game_moves drop constraint if exists moves_payload_len;
+alter table public.game_moves add constraint moves_payload_len check (pg_column_size(payload) <= 65536) not valid;
 alter table public.game_secrets drop constraint if exists game_secrets_size;
-alter table public.game_secrets add constraint game_secrets_size check (octet_length(payload::text) <= 5000) not valid;
+alter table public.game_secrets drop constraint if exists secrets_payload_len;
+alter table public.game_secrets add constraint secrets_payload_len check (pg_column_size(payload) <= 65536) not valid;
