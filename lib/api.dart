@@ -137,7 +137,7 @@ class ChatMessage {
 }
 
 class Chat {
-  Chat({required this.id, required this.kind, this.title, required this.memberIds, required this.members, this.last, this.unread = 0, this.mine});
+  Chat({required this.id, required this.kind, this.title, required this.memberIds, required this.members, this.last, this.unread = 0, this.mine, this.createdBy, this.closedAt, this.roles = const {}});
 
   final String id;
   final String kind;
@@ -147,8 +147,17 @@ class Chat {
   ChatMessage? last;
   int unread;
   Member? mine;
+  final String? createdBy;
+  final DateTime? closedAt;
+  final Map<String, String> roles;
 
   bool get isGroup => kind == 'group';
+  bool get isClosed => closedAt != null;
+  bool isCreator(String me) => createdBy == me;
+  /// Creator, or an admin of this chat. Only these can moderate.
+  bool canModerate(String me) => isCreator(me) || roles[me] == 'admin';
+  /// Only the creator may promote or demote admins.
+  bool canChangeRoles(String me) => isCreator(me);
 
   String titleFor(String myId, String fallback) {
     if (isGroup) return (title == null || title!.isEmpty) ? fallback : title!;
@@ -258,6 +267,9 @@ class LammaApi {
         memberIds: members.map((m) => m['user_id'] as String).toList(),
         members: byId,
         mine: Member.fromMap(mineRow),
+        createdBy: row['created_by'] as String?,
+        closedAt: row['closed_at'] == null ? null : DateTime.tryParse(row['closed_at'] as String),
+        roles: {for (final m in members) m['user_id'] as String: ((m['role'] as String?) ?? 'member')},
       ));
     }
     return chats;
@@ -323,6 +335,23 @@ class LammaApi {
 
   Future<void> setRole(String conversationId, String memberId, String role) async {
     await _db.from('conversation_members').update({'role': role}).eq('conversation_id', conversationId).eq('user_id', memberId);
+  }
+
+  /// Member rows for the group-info sheet, so the UI can show each role.
+  Future<List<Map<String, dynamic>>> memberRows(String conversationId) async {
+    final rows = await _db
+        .from('conversation_members')
+        .select()
+        .eq('conversation_id', conversationId);
+    return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+  }
+
+  /// Closing a group stops new messages for everyone until it is reopened.
+  Future<void> setClosed(String conversationId, bool closed) async {
+    await _db.from('conversations').update({
+      'closed_at': closed ? DateTime.now().toUtc().toIso8601String() : null,
+      'closed_by': closed ? userId : null,
+    }).eq('id', conversationId);
   }
 
   Future<void> removeMember(String conversationId, String memberId) async {

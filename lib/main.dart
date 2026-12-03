@@ -674,6 +674,12 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _isGroup = false;
   bool _pinned = false;
   bool _muted = false;
+  String? _createdBy;
+  Map<String, String> _roles = const {};
+  DateTime? _closedAt;
+  bool get _isCreator => _createdBy != null && _createdBy == _me;
+  bool get _canModerate => _isCreator || _roles[_me] == 'admin';
+  bool get _isClosed => _closedAt != null;
   final ScrollController _scroll = ScrollController();
   int _lastCount = 0;
   Timer? _flush;
@@ -1003,7 +1009,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ListTile(leading: const Icon(Icons.reply), title: Text(strings('reply')), onTap: () => Navigator.pop(sheet, 'reply')),
             ListTile(leading: const Icon(Icons.forward), title: Text(strings('forward')), onTap: () => Navigator.pop(sheet, 'forward')),
             ListTile(leading: const Icon(Icons.visibility_off_outlined), title: Text(strings('deleteForMe')), onTap: () => Navigator.pop(sheet, 'delme')),
-            if (mine)
+            if (mine || _canModerate)
               ListTile(leading: const Icon(Icons.delete_outline), title: Text(strings('deleteForEveryone')), onTap: () => Navigator.pop(sheet, 'delall')),
             const SizedBox(height: 8),
           ],
@@ -1150,6 +1156,9 @@ class _ChatScreenState extends State<ChatScreen> {
       _isGroup = chat?.isGroup ?? false;
       _pinned = chat?.mine?.pinned ?? false;
       _muted = chat?.mine?.muted ?? false;
+      _createdBy = chat?.createdBy;
+      _roles = chat?.roles ?? const {};
+      _closedAt = chat?.closedAt;
     });
     if (messages.isNotEmpty) await api.markRead(widget.conversationId, messages.last.id);
   }
@@ -1157,6 +1166,10 @@ class _ChatScreenState extends State<ChatScreen> {
   String _me = '';
 
   Future<void> _send() async {
+    if (_isClosed) {
+      _snack(AppScope.of(context).strings('groupClosed'));
+      return;
+    }
     final text = _input.text.trim();
     if (text.isEmpty) return;
     final api = AppScope.of(context).api;
@@ -1237,6 +1250,124 @@ class _ChatScreenState extends State<ChatScreen> {
       case 'archive':
         await state.api.setMemberFlags(widget.conversationId, archived: true);
         if (mounted) Navigator.of(context).pop();
+      case 'members':
+        await _openMembers();
+      case 'close':
+        await state.api.setClosed(widget.conversationId, true);
+        if (mounted) setState(() => _closedAt = DateTime.now());
+        _snack(strings('closeGroup'));
+      case 'reopen':
+        await state.api.setClosed(widget.conversationId, false);
+        if (mounted) setState(() => _closedAt = null);
+        _snack(strings('reopenGroup'));
+    }
+  }
+
+  /// Group info: who is in the chat, their role, and the actions this user is
+  /// allowed to take. The rules live in the database as well, so a hidden
+  /// button is not the only thing stopping a member from moderating.
+  Future<void> _openMembers() async {
+    final state = AppScope.of(context);
+    final strings = state.strings;
+    final api = state.api;
+    final me = api.userId!;
+    final rows = await api.memberRows(widget.conversationId);
+    final people = <String, Profile>{};
+    for (final r in rows) {
+      final id = r['user_id'] as String;
+      people[id] = _people[id] ?? await api.profileById(id);
+    }
+    rows.sort((a, b) {
+      int rank(String role, String id) => id == _createdBy ? 0 : (role == 'admin' ? 1 : 2);
+      return rank(a['role'] as String, a['user_id'] as String)
+          .compareTo(rank(b['role'] as String, b['user_id'] as String));
+    });
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheet) => ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.72),
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Text(strings('members'), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
+            ),
+            for (final r in rows)
+              ListTile(
+                title: Text(people[r['user_id']]?.name ?? ''),
+                subtitle: Text([
+                  if (r['user_id'] == _createdBy) strings('creator'),
+                  if (r['role'] == 'admin') strings('admin'),
+                ].join(' · ')),
+                trailing: (r['user_id'] == me)
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.more_vert),
+                        onPressed: () async {
+                          Navigator.pop(sheet);
+                          await _memberAction(r['user_id'] as String, r['role'] as String, people[r['user_id']]?.name ?? '');
+                        },
+                      ),
+              ),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _memberAction(String userId, String role, String name) async {
+    final state = AppScope.of(context);
+    final strings = state.strings;
+    final canDemote = _isCreator && role == 'admin';
+    final canPromote = _isCreator && role == 'member';
+    final canRemove = _isCreator || (_canModerate && role == 'member');
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      useSafeArea: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Text(name, style: const TextStyle(fontWeight: FontWeight.w800)),
+            ),
+            if (canPromote)
+              ListTile(leading: const Icon(Icons.shield_outlined), title: Text(strings('makeAdmin')), onTap: () => Navigator.pop(sheet, 'promote')),
+            if (canDemote)
+              ListTile(leading: const Icon(Icons.remove_moderator_outlined), title: Text(strings('demoteAdmin')), onTap: () => Navigator.pop(sheet, 'demote')),
+            if (canRemove)
+              ListTile(leading: const Icon(Icons.person_remove_outlined), title: Text(strings('removeMember')), onTap: () => Navigator.pop(sheet, 'remove')),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    final api = state.api;
+    try {
+      if (choice == 'promote') {
+        await api.setRole(widget.conversationId, userId, 'admin');
+        setState(() => _roles = {..._roles, userId: 'admin'});
+      } else if (choice == 'demote') {
+        await api.setRole(widget.conversationId, userId, 'member');
+        setState(() => _roles = {..._roles, userId: 'member'});
+      } else if (choice == 'remove') {
+        await api.removeMember(widget.conversationId, userId);
+        setState(() {
+          final next = {..._roles};
+          next.remove(userId);
+          _roles = next;
+        });
+      }
+      _snack(strings('done'));
+    } catch (_) {
+      _snack(strings('somethingWrong'));
     }
   }
 
@@ -1301,6 +1432,9 @@ class _ChatScreenState extends State<ChatScreen> {
           PopupMenuButton<String>(
             onSelected: _menu,
             itemBuilder: (context) => [
+              if (_isGroup) PopupMenuItem(value: 'members', child: Text(strings('members'))),
+              if (_isGroup && _canModerate)
+                PopupMenuItem(value: _isClosed ? 'reopen' : 'close', child: Text(strings(_isClosed ? 'reopenGroup' : 'closeGroup'))),
               PopupMenuItem(value: _pinned ? 'unpin' : 'pin', child: Text(strings(_pinned ? 'unpin' : 'pin'))),
               PopupMenuItem(value: _muted ? 'unmute' : 'mute', child: Text(strings(_muted ? 'unmute' : 'mute'))),
               PopupMenuItem(value: 'archive', child: Text(strings('archive'))),
@@ -1421,6 +1555,17 @@ class _ChatScreenState extends State<ChatScreen> {
                   IconButton(icon: const Icon(Icons.close, size: 18), onPressed: () => setState(() => _replyTo = null)),
                 ],
               ),
+            ),
+          if (_isClosed)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(strings('groupClosed'), style: const TextStyle(fontWeight: FontWeight.w700)),
             ),
           SafeArea(
             top: false,

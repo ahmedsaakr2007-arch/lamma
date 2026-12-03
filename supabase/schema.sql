@@ -20,8 +20,14 @@ create table if not exists public.conversations (
   title text,
   avatar_url text,
   created_by uuid references public.profiles(id) on delete set null,
+  closed_at timestamptz,
+  closed_by uuid references public.profiles(id) on delete set null,
   created_at timestamptz not null default now()
 );
+
+-- a group closed by its creator or an admin takes no new messages until reopened
+alter table public.conversations add column if not exists closed_at timestamptz;
+alter table public.conversations add column if not exists closed_by uuid references public.profiles(id) on delete set null;
 
 create table if not exists public.conversation_members (
   conversation_id uuid not null references public.conversations(id) on delete cascade,
@@ -108,6 +114,12 @@ create table if not exists public.game_moves (
 -- Private answers for the three guessing games (word, draw, forbidden). The
 -- row both players stream never carries the answer; only the player who set it
 -- can read this table, and guesses are checked by game_guess below.
+-- a message body is text typed by a person; 10,000 characters is far above
+-- any real message and stops a client sending a multi-megabyte row.
+alter table public.messages drop constraint if exists messages_body_len;
+alter table public.messages add constraint messages_body_len
+  check (body is null or length(body) <= 10000);
+
 create table if not exists public.game_secrets (
   game_id uuid primary key references public.games(id) on delete cascade,
   owner uuid not null references public.profiles(id) on delete cascade,
@@ -148,6 +160,14 @@ returns boolean language sql security definer stable as $$
                  where m.conversation_id = conv and m.user_id = auth.uid() and m.role = 'admin');
 $$;
 
+create or replace function public.is_creator(conv uuid)
+returns boolean language sql security definer stable set search_path = public as $$
+  select exists (select 1 from public.conversations c where c.id = conv and c.created_by = auth.uid());
+$$;
+
+revoke all on function public.is_creator(uuid) from public, anon;
+grant execute on function public.is_creator(uuid) to authenticated;
+
 -- row level security
 alter table public.profiles enable row level security;
 alter table public.conversations enable row level security;
@@ -182,19 +202,38 @@ create policy conversations_update on public.conversations for update to authent
 drop policy if exists members_read on public.conversation_members;
 create policy members_read on public.conversation_members for select to authenticated using (public.is_member(conversation_id));
 drop policy if exists members_insert on public.conversation_members;
-create policy members_insert on public.conversation_members for insert to authenticated with check (public.is_admin(conversation_id) or user_id = auth.uid());
+create policy members_insert on public.conversation_members for insert to authenticated with check (
+  public.is_admin(conversation_id)
+  or exists (select 1 from public.conversations c where c.id = conversation_id and c.created_by = auth.uid()));
 drop policy if exists members_update on public.conversation_members;
-create policy members_update on public.conversation_members for update to authenticated using (user_id = auth.uid() or public.is_admin(conversation_id));
+create policy members_update on public.conversation_members for update to authenticated
+  using (user_id = auth.uid() or public.is_admin(conversation_id) or public.is_creator(conversation_id))
+  with check (user_id = auth.uid() or public.is_admin(conversation_id) or public.is_creator(conversation_id));
 drop policy if exists members_delete on public.conversation_members;
-create policy members_delete on public.conversation_members for delete to authenticated using (user_id = auth.uid() or public.is_admin(conversation_id));
+-- anyone may leave; the creator may remove anyone; an admin may remove only a
+-- plain member, and never the creator
+create policy members_delete on public.conversation_members for delete to authenticated using (
+  user_id = auth.uid()
+  or public.is_creator(conversation_id)
+  or (public.is_admin(conversation_id)
+      and role = 'member'
+      and not exists (select 1 from public.conversations c
+                      where c.id = conversation_id and c.created_by = conversation_members.user_id)));
 
 -- messages
 drop policy if exists messages_read on public.messages;
 create policy messages_read on public.messages for select to authenticated using (public.is_member(conversation_id));
 drop policy if exists messages_insert on public.messages;
-create policy messages_insert on public.messages for insert to authenticated with check (sender_id = auth.uid() and public.is_member(conversation_id));
+create policy messages_insert on public.messages for insert to authenticated with check (
+  sender_id = auth.uid()
+  and public.is_member(conversation_id)
+  and exists (select 1 from public.conversations c where c.id = conversation_id and c.closed_at is null));
 drop policy if exists messages_update on public.messages;
-create policy messages_update on public.messages for update to authenticated using (sender_id = auth.uid() or public.is_admin(conversation_id));
+-- the sender edits or deletes their own message; admins and the creator may
+-- delete anyone's (body edits still limited by guard_message_update)
+create policy messages_update on public.messages for update to authenticated
+  using (sender_id = auth.uid() or public.is_admin(conversation_id) or public.is_creator(conversation_id))
+  with check (sender_id = auth.uid() or public.is_admin(conversation_id) or public.is_creator(conversation_id));
 
 -- receipts
 drop policy if exists receipts_read on public.message_receipts;
@@ -247,15 +286,18 @@ drop policy if exists moves_read on public.game_moves;
 create policy moves_read on public.game_moves for select to authenticated using (
   exists (select 1 from public.games g where g.id = game_id and public.is_member(g.conversation_id)));
 drop policy if exists moves_insert on public.game_moves;
-create policy moves_insert on public.game_moves for insert to authenticated with check (user_id = auth.uid());
+create policy moves_insert on public.game_moves for insert to authenticated
+with check (
+  user_id = auth.uid()
+  and exists (select 1 from public.games g where g.id = game_id and public.is_member(g.conversation_id))
+);
 
--- scores: everyone can read, you write your own row
+-- scores: read only. The client never writes this table, so no insert or
+-- update policy exists; that stops anyone editing their own record.
 drop policy if exists scores_read on public.scores;
 create policy scores_read on public.scores for select to authenticated using (true);
 drop policy if exists scores_write on public.scores;
-create policy scores_write on public.scores for insert to authenticated with check (user_id = auth.uid());
 drop policy if exists scores_update on public.scores;
-create policy scores_update on public.scores for update to authenticated using (user_id = auth.uid());
 
 -- calls (stage 4)
 drop policy if exists calls_read on public.calls;
@@ -274,21 +316,25 @@ drop policy if exists media_write on storage.objects;
 create policy media_write on storage.objects for insert to authenticated with check (bucket_id = 'media');
 
 -- realtime: publish the tables the client subscribes to
-alter publication supabase_realtime add table public.messages;
-alter publication supabase_realtime add table public.typing;
-alter publication supabase_realtime add table public.games;
-alter publication supabase_realtime add table public.reactions;
-alter publication supabase_realtime add table public.conversation_members;
+do $$
+declare t text;
+begin
+  foreach t in array array['messages','typing','games','reactions','conversation_members'] loop
+    if not exists (select 1 from pg_publication_tables
+                   where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t) then
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    end if;
+  end loop;
+end $$;
 
 -- hardening: membership and message guards, per-conversation storage (peer review, stage 2)
 create or replace function public.guard_member_insert() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   if new.role = 'admin'
-     and not public.is_admin(new.conversation_id)
      and not exists (select 1 from public.conversations c
                      where c.id = new.conversation_id and c.created_by = auth.uid()) then
-    raise exception 'only an admin can add an admin';
+    raise exception 'only the chat creator can add an admin';
   end if;
   return new;
 end $$;
@@ -304,8 +350,16 @@ begin
      or new.user_id is distinct from old.user_id then
     raise exception 'membership identity cannot change';
   end if;
-  if new.role is distinct from old.role and not public.is_admin(old.conversation_id) then
-    raise exception 'only an admin can change a role';
+  if new.role is distinct from old.role then
+    -- only the chat creator promotes or demotes admins, and the creator keeps
+    -- their own role
+    if (select c.created_by from public.conversations c where c.id = old.conversation_id)
+       is distinct from auth.uid() then
+      raise exception 'only the chat creator can change roles';
+    end if;
+    if old.user_id = (select c.created_by from public.conversations c where c.id = old.conversation_id) then
+      raise exception 'the creator keeps their role';
+    end if;
   end if;
   return new;
 end $$;
@@ -313,11 +367,6 @@ end $$;
 drop trigger if exists members_update_guard on public.conversation_members;
 create trigger members_update_guard before update on public.conversation_members
 for each row execute function public.guard_member_update();
-
-drop policy if exists messages_update on public.messages;
-create policy messages_update on public.messages for update to authenticated
-  using (sender_id = auth.uid())
-  with check (sender_id = auth.uid());
 
 create or replace function public.guard_message_update() returns trigger
 language plpgsql as $$
@@ -332,6 +381,15 @@ begin
      or new.forwarded_from is distinct from old.forwarded_from
      or new.duration_ms is distinct from old.duration_ms then
     raise exception 'only the message body, media and deletion state can change';
+  end if;
+  -- someone other than the sender (an admin or the creator) may only delete it
+  if auth.uid() is not null and auth.uid() is distinct from old.sender_id
+     and (new.deleted_for_all is not true
+          or new.body <> ''
+          or new.media_path is not null
+          or new.media_mime is distinct from old.media_mime
+          or new.media_bytes is distinct from old.media_bytes) then
+    raise exception 'only the sender can edit a message; admins can only delete it';
   end if;
   return new;
 end $$;
@@ -428,6 +486,8 @@ begin
     end if;
     if position(v_letter in v_word) > 0 then
       v_found := v_found || to_jsonb(v_letter);
+      -- split into characters: string_to_array with an empty delimiter
+      -- returns the whole word as one element, regexp_split_to_table does not
       v_over := not exists (
         select 1 from regexp_split_to_table(v_word, '') as c
         where c <> ' ' and not v_found ? c
@@ -475,78 +535,96 @@ begin
     raise exception 'this game is not checked on the server';
   end if;
 
-  update public.games set state = v_state,
-    status = case when coalesce((v_state->>'over')::boolean, false) then 'finished' else 'open' end,
-    updated_at = now() where id = p_game;
+  -- A guessing game that is not over yet stays open: the word game needs
+  -- several letters, so only finish the row when the state says it is over.
+  update public.games
+     set state = v_state,
+         status = case when coalesce((v_state->>'over')::boolean, false) then 'finished' else status end,
+         updated_at = now()
+   where id = p_game;
   return v_state;
 end;
 $$;
 
 grant select, insert, update, delete on public.game_secrets to authenticated;
-grant execute on function public.game_guess(uuid, jsonb) to authenticated;
-
--- hardening round 2 (peer security review, run after the sections above)
--- 1. A move can only be added to a game in a conversation you belong to.
-drop policy if exists moves_insert on public.game_moves;
-create policy moves_insert on public.game_moves for insert to authenticated
-with check (
-  user_id = auth.uid()
-  and exists (select 1 from public.games g where g.id = game_id and public.is_member(g.conversation_id))
-);
-
--- 2. game_guess is for signed-in players only; the anon role cannot call it.
 revoke execute on function public.game_guess(uuid, jsonb) from public, anon;
 grant execute on function public.game_guess(uuid, jsonb) to authenticated;
 
--- 3. Message text size limit (10000 characters, as on the live database). NOT VALID keeps old rows untouched.
-alter table public.messages drop constraint if exists messages_body_len;
-alter table public.messages add constraint messages_body_len check (char_length(body) <= 10000) not valid;
-
--- hardening round 3 (same classes of defect, checked across the whole schema)
--- 1. Joining a chat: only an admin of it, or the person who created it, can add members.
---    (Before, anyone signed in could add themselves to any chat they knew the id of.)
+-- ===== peer review round 3 (security) =====
+-- 1. only the chat's creator or an admin can add a member
 drop policy if exists members_insert on public.conversation_members;
 create policy members_insert on public.conversation_members for insert to authenticated
 with check (
-  public.is_admin(conversation_id)
-  or exists (select 1 from public.conversations c where c.id = conversation_id and c.created_by = auth.uid())
+  exists (select 1 from public.conversations c
+          where c.id = conversation_id and c.created_by = auth.uid())
+  or public.is_admin(conversation_id)
 );
 
--- 2. Receipts and reactions only on messages of chats you belong to.
+-- 2. a receipt or a reaction needs membership of that message's chat
 drop policy if exists receipts_write on public.message_receipts;
-create policy receipts_write on public.message_receipts for insert to authenticated with check (
+create policy receipts_write on public.message_receipts for insert to authenticated
+with check (
   user_id = auth.uid()
-  and exists (select 1 from public.messages m where m.id = message_id and public.is_member(m.conversation_id)));
-drop policy if exists reactions_write on public.reactions;
-create policy reactions_write on public.reactions for insert to authenticated with check (
-  user_id = auth.uid()
-  and exists (select 1 from public.messages m where m.id = message_id and public.is_member(m.conversation_id)));
+  and exists (select 1 from public.messages m
+              where m.id = message_id and public.is_member(m.conversation_id))
+);
 
--- 3. A game's private answer can only be created by the player who sets it (first player of the game).
+drop policy if exists reactions_write on public.reactions;
+create policy reactions_write on public.reactions for insert to authenticated
+with check (
+  user_id = auth.uid()
+  and exists (select 1 from public.messages m
+              where m.id = message_id and public.is_member(m.conversation_id))
+);
+
+-- 3. only the setter (players[0]) can plant the private answer
 drop policy if exists game_secrets_owner on public.game_secrets;
-drop policy if exists game_secrets_read on public.game_secrets;
-create policy game_secrets_read on public.game_secrets for select to authenticated using (owner = auth.uid());
-drop policy if exists game_secrets_insert on public.game_secrets;
-create policy game_secrets_insert on public.game_secrets for insert to authenticated with check (
+create policy game_secrets_owner on public.game_secrets for all to authenticated
+using (owner = auth.uid())
+with check (
   owner = auth.uid()
   and exists (select 1 from public.games g
               where g.id = game_id and public.is_member(g.conversation_id)
-                and g.state->'players'->>0 = auth.uid()::text));
-drop policy if exists game_secrets_update on public.game_secrets;
-create policy game_secrets_update on public.game_secrets for update to authenticated
-  using (owner = auth.uid()) with check (owner = auth.uid());
-drop policy if exists game_secrets_delete on public.game_secrets;
-create policy game_secrets_delete on public.game_secrets for delete to authenticated using (owner = auth.uid());
+                and (g.state->'players'->>0) = auth.uid()::text)
+);
 
--- 4. Helper functions are for signed-in users only.
-revoke execute on function public.is_member(uuid) from public, anon;
-revoke execute on function public.is_admin(uuid) from public, anon;
+-- 4. is_member/is_admin are policy helpers, not RPCs
+revoke all on function public.is_member(uuid) from public, anon;
+revoke all on function public.is_admin(uuid) from public, anon;
 grant execute on function public.is_member(uuid) to authenticated;
 grant execute on function public.is_admin(uuid) to authenticated;
 
--- 5. A game whose state says it is over is always closed, whoever wrote the state,
---    except a game a player deliberately closed (the app writes over=true,
---    abandoned=true for that), which keeps status abandoned.
+-- 5. length caps on everything a client can write
+alter table public.profiles drop constraint if exists profiles_len;
+alter table public.profiles add constraint profiles_len check (
+  (display_name is null or char_length(display_name) <= 60)
+  and (status_text is null or char_length(status_text) <= 140)
+  and (phone_e164 is null or char_length(phone_e164) <= 20)
+  and (avatar_url is null or char_length(avatar_url) <= 500));
+
+alter table public.conversations drop constraint if exists conversations_len;
+alter table public.conversations add constraint conversations_len check (
+  (title is null or char_length(title) <= 80)
+  and (avatar_url is null or char_length(avatar_url) <= 500));
+
+alter table public.reactions drop constraint if exists reactions_emoji_len;
+alter table public.reactions add constraint reactions_emoji_len check (char_length(emoji) <= 16);
+
+alter table public.messages drop constraint if exists messages_media_len;
+alter table public.messages add constraint messages_media_len check (
+  (media_path is null or char_length(media_path) <= 300)
+  and (media_mime is null or char_length(media_mime) <= 100));
+
+alter table public.games drop constraint if exists games_state_len;
+alter table public.games add constraint games_state_len check (pg_column_size(state) <= 65536);
+
+alter table public.game_moves drop constraint if exists moves_payload_len;
+alter table public.game_moves add constraint moves_payload_len check (pg_column_size(payload) <= 65536);
+
+alter table public.game_secrets drop constraint if exists secrets_payload_len;
+alter table public.game_secrets add constraint secrets_payload_len check (pg_column_size(payload) <= 65536);
+
+-- 6. a game whose state says it is over is finished
 create or replace function public.games_status_guard() returns trigger
 language plpgsql as $$
 begin
@@ -555,37 +633,28 @@ begin
       -- a deliberately closed game is never left open
       if new.status = 'open' then new.status := 'abandoned'; end if;
     elsif new.status <> 'abandoned' then
+      -- and a closed game is never resurrected as finished by a stale client
       new.status := 'finished';
     end if;
   end if;
   return new;
 end $$;
-drop trigger if exists games_close_finished on public.games;
+
 drop trigger if exists games_status_guard on public.games;
 create trigger games_status_guard before insert or update on public.games
 for each row execute function public.games_status_guard();
 
--- 6. Length caps on the other free-text and json columns (NOT VALID: old rows are left alone).
-alter table public.profiles drop constraint if exists profiles_len;
-alter table public.profiles add constraint profiles_len check (
-  (display_name is null or char_length(display_name) <= 60)
-  and (status_text is null or char_length(status_text) <= 140)
-  and (phone_e164 is null or char_length(phone_e164) <= 20)
-  and (avatar_url is null or char_length(avatar_url) <= 500)) not valid;
-alter table public.conversations drop constraint if exists conversations_len;
-alter table public.conversations add constraint conversations_len check (
-  char_length(coalesce(title, '')) <= 80 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
-alter table public.reactions drop constraint if exists reactions_emoji_len;
-alter table public.reactions add constraint reactions_emoji_len check (char_length(emoji) <= 16) not valid;
-alter table public.messages drop constraint if exists messages_media_len;
-alter table public.messages add constraint messages_media_len check (
-  (media_path is null or char_length(media_path) <= 300)
-  and (media_mime is null or char_length(media_mime) <= 100)) not valid;
-alter table public.games drop constraint if exists games_state_len;
-alter table public.games add constraint games_state_len check (pg_column_size(state) <= 65536) not valid;
-alter table public.game_moves drop constraint if exists game_moves_size;
-alter table public.game_moves drop constraint if exists moves_payload_len;
-alter table public.game_moves add constraint moves_payload_len check (pg_column_size(payload) <= 65536) not valid;
-alter table public.game_secrets drop constraint if exists game_secrets_size;
-alter table public.game_secrets drop constraint if exists secrets_payload_len;
-alter table public.game_secrets add constraint secrets_payload_len check (pg_column_size(payload) <= 65536) not valid;
+-- 7. the chat creator is fixed: an admin who can update the conversation row
+--    must not be able to make themselves the creator (that would bypass the
+--    creator-only rules). Skipped when there is no signed-in user (cascades).
+create or replace function public.guard_conversation_update() returns trigger
+language plpgsql as $$
+begin
+  if auth.uid() is not null and new.created_by is distinct from old.created_by then
+    raise exception 'the chat creator cannot change';
+  end if;
+  return new;
+end $$;
+drop trigger if exists conversations_update_guard on public.conversations;
+create trigger conversations_update_guard before update on public.conversations
+for each row execute function public.guard_conversation_update();
