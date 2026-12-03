@@ -65,7 +65,7 @@ flutter build web --release
 flutter build apk --release --target-platform android-arm64
 ```
 
-On the web build, `?phone=%2B201111111111&password=YOUR-PASSWORD` fills in the normal sign-in and signs in, and `&open=1` opens the first chat (the screenshot tests use it; the phone build ignores both). It is the same sign-in as the form, with the fields taken from the address.
+On the web build, `?open=1` opens the first chat once you are signed in (the screenshot tests use it; the phone build ignores it). Signing in from the address (`?phone=` and `&password=`) was removed for safety: passwords do not belong in URLs, so sign in with the form.
 
 To use your own backend: create a free Supabase project, run `supabase/schema.sql` in its SQL editor, turn off email confirmation (Auth settings), and put your project URL and anon key in `lib/api.dart`. The anon key is a public client key by design; the service key is never in this repository.
 
