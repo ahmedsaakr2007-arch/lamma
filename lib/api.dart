@@ -10,6 +10,7 @@
 library;
 
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -340,6 +341,71 @@ class LammaApi {
     return rows.map(ChatMessage.fromMap).toList().reversed.toList();
   }
 
+  // ---------- games ----------
+
+  /// Starts a game row. The whole game state lives in one jsonb column so both
+  /// players read the same object and realtime keeps them in step.
+  Future<Map<String, dynamic>> createGame(String conversationId, String kind, Map<String, dynamic> state) async {
+    final row = await _db.from('games').insert({
+      'conversation_id': conversationId,
+      'kind': kind,
+      'state': state,
+      'created_by': userId,
+    }).select().single();
+    return Map<String, dynamic>.from(row);
+  }
+
+  /// One-shot read of a game row. The realtime stream takes a moment to send
+  /// its first event, and without this the card sits empty in the meantime.
+  Future<Map<String, dynamic>?> gameById(String gameId) async {
+    final rows = await _db.from('games').select().eq('id', gameId).limit(1);
+    if (rows.isEmpty) return null;
+    return Map<String, dynamic>.from(rows.first);
+  }
+
+  Stream<Map<String, dynamic>?> watchGame(String gameId) => _db
+      .from('games')
+      .stream(primaryKey: ['id'])
+      .eq('id', gameId)
+      .map((rows) => rows.isEmpty ? null : Map<String, dynamic>.from(rows.first));
+
+  Future<void> saveGame(String gameId, Map<String, dynamic> state, {String? turnUser, bool clearTurn = false, String? status}) async {
+    final patch = <String, dynamic>{
+      'state': state,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    if (clearTurn) {
+      patch['turn_user'] = null;
+    } else if (turnUser != null) {
+      patch['turn_user'] = turnUser;
+    }
+    if (status != null) patch['status'] = status;
+    await _db.from('games').update(patch).eq('id', gameId);
+  }
+
+  Future<void> addGameMove(String gameId, Map<String, dynamic> payload) async {
+    await _db.from('game_moves').insert({'game_id': gameId, 'user_id': userId, 'payload': payload});
+  }
+
+  /// The private answer of a guessing game. Only the player who set it can read
+  /// this row; the other player's read comes back empty.
+  Future<Map<String, dynamic>?> gameSecret(String gameId) async {
+    final rows = await _db.from('game_secrets').select().eq('game_id', gameId).limit(1);
+    if (rows.isEmpty) return null;
+    return Map<String, dynamic>.from((rows.first['payload'] as Map?) ?? const {});
+  }
+
+  Future<void> setGameSecret(String gameId, Map<String, dynamic> payload) async {
+    await _db.from('game_secrets').upsert({'game_id': gameId, 'owner': userId, 'payload': payload});
+  }
+
+  /// A guess is checked on the server, because the answer never reaches the
+  /// guesser's phone. Returns the new game state.
+  Future<Map<String, dynamic>> gameGuess(String gameId, Object choice) async {
+    final res = await _db.rpc('game_guess', params: {'p_game': gameId, 'p_choice': choice});
+    return Map<String, dynamic>.from(res as Map);
+  }
+
   /// Realtime feed for one conversation: any insert, update or delete.
   Stream<List<Map<String, dynamic>>> watchMessages(String conversationId) {
     return _db.from('messages').stream(primaryKey: ['id']).eq('conversation_id', conversationId).order('id');
@@ -357,6 +423,27 @@ class LammaApi {
     return ChatMessage.fromMap(row);
   }
 
+  Future<ChatMessage> sendGame(String conversationId, String gameId) async {
+    final row = await _db.from('messages').insert({
+      'conversation_id': conversationId,
+      'sender_id': userId,
+      'kind': 'game',
+      'body': gameId,
+    }).select().single();
+    return ChatMessage.fromMap(row);
+  }
+
+  Future<ChatMessage> sendSticker(String conversationId, String code, {String? forwardedFrom}) async {
+    final row = await _db.from('messages').insert({
+      'conversation_id': conversationId,
+      'sender_id': userId,
+      'kind': 'sticker',
+      'body': code,
+      'forwarded_from': forwardedFrom,
+    }).select().single();
+    return ChatMessage.fromMap(row);
+  }
+
   Future<ChatMessage> sendMedia({
     required String conversationId,
     required String kind,
@@ -365,8 +452,10 @@ class LammaApi {
     required int bytes,
     String body = '',
     int? durationMs,
+    String? forwardedFrom,
   }) async {
     final row = await _db.from('messages').insert({
+      'forwarded_from': forwardedFrom,
       'conversation_id': conversationId,
       'sender_id': userId,
       'kind': kind,
@@ -379,13 +468,25 @@ class LammaApi {
     return ChatMessage.fromMap(row);
   }
 
-  Future<String> uploadMedia(String conversationId, List<int> bytes, String extension, String mime) async {
+  Future<String> uploadMedia(String conversationId, Uint8List bytes, String extension, String mime) async {
     final path = '$conversationId/${DateTime.now().microsecondsSinceEpoch}.$extension';
-    await _db.storage.from('media').uploadBinary(path, bytes as dynamic, fileOptions: FileOptions(contentType: mime));
+    await _db.storage.from('media').uploadBinary(path, bytes, fileOptions: FileOptions(contentType: mime));
     return path;
   }
 
   Future<String> signedMediaUrl(String path) => _db.storage.from('media').createSignedUrl(path, 3600);
+
+  /// Reads a stored file back, used when forwarding media into another chat so
+  /// the copy gets a path inside the receiving conversation.
+  Future<Uint8List> downloadMedia(String path) => _db.storage.from('media').download(path);
+
+  /// Removes a stored file. Only the uploader can do this; failures are ignored
+  /// because the message row is already gone for everyone.
+  Future<void> deleteMedia(String path) async {
+    try {
+      await _db.storage.from('media').remove([path]);
+    } catch (_) {}
+  }
 
   Future<void> markRead(String conversationId, int messageId) async {
     final me = userId!;
@@ -412,7 +513,13 @@ class LammaApi {
   }
 
   Future<void> deleteForEveryone(int messageId) async {
+    final rows = await _db.from('messages').select('media_path').eq('id', messageId).limit(1);
+    final path = rows.isEmpty ? null : rows.first['media_path'] as String?;
     await _db.from('messages').update({'deleted_for_all': true, 'body': '', 'media_path': null}).eq('id', messageId);
+    if (path != null && path.isNotEmpty) {
+      final stillUsed = await _db.from('messages').select('id').eq('media_path', path).limit(1);
+      if (stillUsed.isEmpty) await deleteMedia(path);
+    }
   }
 
   Future<void> deleteForMe(int messageId) async {

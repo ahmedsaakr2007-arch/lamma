@@ -1,8 +1,8 @@
 # لمّة (Lamma)
 
-A WhatsApp-style chat app for a class of friends, with games that will be played inside the conversation. Arabic first with full right-to-left layout, English second. One Flutter codebase builds the Android app and the web app. Messages travel between different phones through a hosted Supabase project (free plan).
+A WhatsApp-style chat app for a class of friends, with eight games played inside the conversation. Arabic first with full right-to-left layout, English second. One Flutter codebase builds the Android app and the web app. Messages travel between different phones through a hosted Supabase project (free plan).
 
-Live web app: https://lamma-ahmed-chat.netlify.app
+Live web app: https://lamma-chat-3ny.pages.dev
 Demo accounts (phone number, password `lamma1234`): +201111111111 سارة, +201222222222 يوسف, +201333333333 منى.
 
 ## Important: numbers are typed, not verified
@@ -14,11 +14,11 @@ Sign-up uses a phone number plus a display name. The number is stored in interna
 | Stage | What | State |
 | --- | --- | --- |
 | 1 | Accounts, direct chats, groups, realtime send/receive, read receipts, typing, last seen, in-chat search, pin/mute/archive, offline queue | Working and tested between separate sessions (see Tests). Not yet tested on a real Android device. |
-| 2 | Voice notes, photos, videos, files, stickers, reply, reactions, forward, delete, profile picture, status | Database and client code partly written, **not working or tested yet** |
-| 3 | Eight games inside chats (word guess, trivia, X-O, rock-paper-scissors, draw and guess, memory match, would-you-rather, forbidden word) | Tables and an X-O board only. **Not working yet.** |
+| 2 | Voice notes, photos, videos, files, stickers, emoji, reply, reactions, forward, delete, profile picture, status | Working and checked between two clients: text, photos, videos and files up to 25 MB, voice notes, stickers and emoji, reply, reactions, forward, delete for me and for everyone, profile picture, status |
+| 3 | Eight games inside chats: rock-paper-scissors, memory match, X-O, word guess, would you rather, trivia, draw and guess, forbidden word | Working. Each of the eight was played to a finish between two real clients on the live web build. The Android build in Drive predates them |
 | 4 | Audio and video calls | Only an empty `calls` table. **Not started.** |
 
-Known limits: the offline queue holds unsent text only while the app stays open (nothing survives closing the app); the free Netlify host shows a small "Powered by Netlify" badge on the web build; the APK is arm64 only and signed with the Android debug key (fine for sideloading, not for a store).
+Known limits: the offline queue holds unsent text only while the app stays open (nothing survives closing the app); the web build is hosted on Cloudflare Pages, which adds no badge; the APK is arm64 only and signed with the Android debug key (fine for sideloading, not for a store).
 
 ## How it works
 
@@ -32,6 +32,27 @@ Known limits: the offline queue holds unsent text only while the app stays open 
 ![database](docs/erd.png)
 
 ![message flow](docs/flow.png)
+
+## Games
+
+Eight games sit inside any chat. Open the games button next to the message box, pick a game, and both people play in the same conversation.
+
+| Game | How a round goes |
+| --- | --- |
+| حجرة ورقة مقص | both pick at the same time; the round line names who won it |
+| لعبة الذاكرة | sixteen face-down cards, two flips a turn, a matching pair scores and stays open |
+| إكس أو | three by three, three in a row wins |
+| خمن الكلمة | one person picks a word, the other guesses letter by letter on an Arabic keyboard; six wrong letters loses |
+| تفضل إيه | both answer privately, then the card says whether you agreed |
+| أسئلة وأجوبة | three questions, a point for each right answer, the right answer shown at the end of each |
+| ارسم وخمن | one draws on a grid, the other guesses what it is |
+| الكلمة الممنوعة | one picks three clue words out of eight, the other guesses the secret word from six; picking the trap word loses |
+
+Every move is a row in `game_moves` with a small jsonb payload. Each phone rebuilds the game state from those rows in `lib/game.dart`, so a game does not need both phones awake at the same moment, and the same code serves the Android app and the web build.
+
+Drawing and the forbidden word are tap-only: the drawing board takes taps on a grid rather than free strokes, and the clue words are tapped rather than typed. Typing free text on a phone was slow and messy in testing. Changing either to typed input is a small change.
+
+![games](docs/games.png)
 
 ## Run it
 
@@ -48,8 +69,8 @@ To use your own backend: create a free Supabase project, run `supabase/schema.sq
 
 ## Tests
 
-- `flutter test` runs 14 unit tests: phone-number normalisation, login email, X-O rules and bot, Arabic/English strings.
-- `python3 test/server_e2e.py` signs up three throw-away accounts on the real server and checks 13 rules: direct chat send/read, non-members cannot read or send, nobody can send as someone else, a 3-member group where everyone sees everyone's messages.
+- `flutter test` runs 53 unit tests: phone-number normalisation, login email, the rules of all eight games (including that every word in the word bank can be typed on the letter board), and the Arabic/English strings.
+- `python3 test/server_e2e.py` signs up three throw-away accounts and checks 25 rules against the real server: direct chat send and read, non-members cannot read or send, nobody can send as someone else, a 3-member group where everyone sees everyone's messages, nobody can rewrite or move someone else's message, and storage folders that only members can use.
 - `flutter analyze` reports no errors or warnings (some deprecation notes from newer Flutter versions remain).
 
 ## Layout
@@ -58,8 +79,12 @@ To use your own backend: create a free Supabase project, run `supabase/schema.sq
 lib/        app code (main.dart screens, api.dart server calls, game.dart, i18n.dart, theme.dart)
 supabase/   schema.sql, the whole database with security rules
 test/       unit tests and the server end-to-end check
-docs/       diagrams (.dot sources and .png)
+docs/       diagrams (.dot sources and .png), and the peer stress-test note
 assets/     photo and Noto Sans Arabic font
 ```
 
 Palette: berry and apricot ("توت") is the default; two other palettes are in Settings. Dark mode toggle is in the top corner.
+
+## Credits
+
+Stickers are Google Noto Animated Emoji, licensed CC BY 4.0 (https://googlefonts.github.io/noto-emoji-animation/). They are resized to 160 px in `assets/stickers/`.

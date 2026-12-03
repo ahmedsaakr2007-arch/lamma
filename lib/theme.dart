@@ -10,6 +10,7 @@ class Palette {
     required this.nameKey,
     required this.seed,
     required this.accent,
+    required this.accentInk,
     required this.lightBackground,
     required this.lightSurface,
     required this.lightMine,
@@ -24,6 +25,15 @@ class Palette {
   final String nameKey;
   final Color seed;
   final Color accent;
+
+  /// A darker tone of [accent] for text and icons on light surfaces. The bright
+  /// accent is a fill colour only: it reaches about 2:1 against white, which is
+  /// fine behind something, not as something to read.
+  final Color accentInk;
+
+  /// What goes on top of an accent fill.
+  Color get onAccent => const Color(0xDD000000);
+
   final Color lightBackground;
   final Color lightSurface;
   final Color lightMine;
@@ -45,6 +55,7 @@ const palettes = <Palette>[
     nameKey: 'paletteA',
     seed: Color(0xFF0E7490),
     accent: Color(0xFFF59E0B),
+    accentInk: Color(0xFF92400E),
     lightBackground: Color(0xFFEFF7F8),
     lightSurface: Color(0xFFFFFFFF),
     lightMine: Color(0xFF0E7490),
@@ -59,6 +70,7 @@ const palettes = <Palette>[
     nameKey: 'paletteB',
     seed: Color(0xFF9D174D),
     accent: Color(0xFFFB923C),
+    accentInk: Color(0xFF9A3412),
     lightBackground: Color(0xFFFDF4F6),
     lightSurface: Color(0xFFFFFFFF),
     lightMine: Color(0xFF9D174D),
@@ -73,6 +85,7 @@ const palettes = <Palette>[
     nameKey: 'paletteC',
     seed: Color(0xFF5B21B6),
     accent: Color(0xFF84CC16),
+    accentInk: Color(0xFF3F6212),
     lightBackground: Color(0xFFF6F4FD),
     lightSurface: Color(0xFFFFFFFF),
     lightMine: Color(0xFF5B21B6),
@@ -92,6 +105,13 @@ ThemeData buildTheme(Palette palette, Brightness brightness) {
     brightness: brightness,
     secondary: palette.accent,
     surface: palette.surface(brightness),
+  ).copyWith(
+    // Keep the real board colour as the primary, so filled buttons and the send
+    // button are the strong berry/teal/violet and not a washed-out tint of it.
+    primary: brightness == Brightness.light ? palette.seed : palette.bubbleMine(brightness),
+    onPrimary: Colors.white,
+    secondary: palette.accent,
+    onSecondary: const Color(0xDD000000),
   );
   final base = ThemeData(
     colorScheme: scheme,

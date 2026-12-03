@@ -105,6 +105,16 @@ create table if not exists public.game_moves (
   created_at timestamptz not null default now()
 );
 
+-- Private answers for the three guessing games (word, draw, forbidden). The
+-- row both players stream never carries the answer; only the player who set it
+-- can read this table, and guesses are checked by game_guess below.
+create table if not exists public.game_secrets (
+  game_id uuid primary key references public.games(id) on delete cascade,
+  owner uuid not null references public.profiles(id) on delete cascade,
+  payload jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
 create table if not exists public.scores (
   user_id uuid not null references public.profiles(id) on delete cascade,
   game_kind text not null,
@@ -217,6 +227,11 @@ drop policy if exists typing_update on public.typing;
 create policy typing_update on public.typing for update to authenticated using (user_id = auth.uid());
 
 -- games
+alter table public.game_secrets enable row level security;
+drop policy if exists game_secrets_owner on public.game_secrets;
+create policy game_secrets_owner on public.game_secrets for all to authenticated
+  using (owner = auth.uid()) with check (owner = auth.uid());
+
 drop policy if exists games_read on public.games;
 create policy games_read on public.games for select to authenticated using (public.is_member(conversation_id));
 drop policy if exists games_insert on public.games;
@@ -260,3 +275,206 @@ alter publication supabase_realtime add table public.typing;
 alter publication supabase_realtime add table public.games;
 alter publication supabase_realtime add table public.reactions;
 alter publication supabase_realtime add table public.conversation_members;
+
+-- hardening: membership and message guards, per-conversation storage (peer review, stage 2)
+create or replace function public.guard_member_insert() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.role = 'admin'
+     and not public.is_admin(new.conversation_id)
+     and not exists (select 1 from public.conversations c
+                     where c.id = new.conversation_id and c.created_by = auth.uid()) then
+    raise exception 'only an admin can add an admin';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists members_insert_guard on public.conversation_members;
+create trigger members_insert_guard before insert on public.conversation_members
+for each row execute function public.guard_member_insert();
+
+create or replace function public.guard_member_update() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.conversation_id is distinct from old.conversation_id
+     or new.user_id is distinct from old.user_id then
+    raise exception 'membership identity cannot change';
+  end if;
+  if new.role is distinct from old.role and not public.is_admin(old.conversation_id) then
+    raise exception 'only an admin can change a role';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists members_update_guard on public.conversation_members;
+create trigger members_update_guard before update on public.conversation_members
+for each row execute function public.guard_member_update();
+
+drop policy if exists messages_update on public.messages;
+create policy messages_update on public.messages for update to authenticated
+  using (sender_id = auth.uid())
+  with check (sender_id = auth.uid());
+
+create or replace function public.guard_message_update() returns trigger
+language plpgsql as $$
+begin
+  if new.id is distinct from old.id
+     or new.conversation_id is distinct from old.conversation_id
+     or new.sender_id is distinct from old.sender_id
+     or new.client_id is distinct from old.client_id
+     or new.kind is distinct from old.kind
+     or new.created_at is distinct from old.created_at
+     or new.reply_to_id is distinct from old.reply_to_id
+     or new.forwarded_from is distinct from old.forwarded_from
+     or new.duration_ms is distinct from old.duration_ms then
+    raise exception 'only the message body, media and deletion state can change';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists messages_update_guard on public.messages;
+create trigger messages_update_guard before update on public.messages
+for each row execute function public.guard_message_update();
+
+drop policy if exists media_read on storage.objects;
+create policy media_read on storage.objects for select to authenticated
+using (
+  bucket_id = 'media' and (
+    name like 'avatars/%'
+    or (split_part(name,'/',1) ~ '^[0-9a-fA-F-]{36}$'
+        and public.is_member((split_part(name,'/',1))::uuid))
+  )
+);
+
+drop policy if exists media_write on storage.objects;
+create policy media_write on storage.objects for insert to authenticated
+with check (
+  bucket_id = 'media' and (
+    name like 'avatars/%'
+    or (split_part(name,'/',1) ~ '^[0-9a-fA-F-]{36}$'
+        and public.is_member((split_part(name,'/',1))::uuid))
+  )
+);
+
+drop policy if exists media_delete on storage.objects;
+create policy media_delete on storage.objects for delete to authenticated
+using (bucket_id = 'media' and owner = auth.uid());
+
+drop policy if exists media_update on storage.objects;
+create policy media_update on storage.objects for update to authenticated
+using (bucket_id = 'media' and owner = auth.uid());
+
+-- Checks one guess of a guessing game against the private answer, so the
+-- answer never has to reach the guesser's phone. Returns the new game state.
+create or replace function public.game_guess(p_game uuid, p_choice jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  g public.games;
+  st jsonb;
+  sec jsonb;
+  players jsonb;
+  me text := auth.uid()::text;
+  v_found jsonb;
+  v_wrong jsonb;
+  v_options jsonb;
+  v_word text;
+  v_target text;
+  v_forbidden text;
+  v_answer int;
+  v_letter text;
+  v_idx int;
+  v_picked text;
+  v_correct boolean;
+  v_over boolean := false;
+  v_winner text;
+  v_state jsonb;
+begin
+  select * into g from public.games where id = p_game;
+  if g.id is null then
+    raise exception 'game not found';
+  end if;
+  if not public.is_member(g.conversation_id) then
+    raise exception 'not a member of this conversation';
+  end if;
+  if g.status <> 'open' then
+    return g.state;
+  end if;
+  st := g.state;
+  players := coalesce(st->'players', '[]'::jsonb);
+  if jsonb_array_length(players) < 2 or (players->>1) <> me then
+    raise exception 'not your turn';
+  end if;
+  select payload into sec from public.game_secrets where game_id = p_game;
+  sec := coalesce(sec, '{}'::jsonb);
+
+  if g.kind = 'word' then
+    v_word := sec->>'word';
+    v_letter := p_choice #>> '{}';
+    if v_word is null or v_letter is null or v_letter = '' then
+      raise exception 'bad move';
+    end if;
+    v_found := coalesce(st->'found', '[]'::jsonb);
+    v_wrong := coalesce(st->'wrong', '[]'::jsonb);
+    if v_found ? v_letter or v_wrong ? v_letter then
+      return st;
+    end if;
+    if position(v_letter in v_word) > 0 then
+      v_found := v_found || to_jsonb(v_letter);
+      v_over := not exists (
+        select 1 from unnest(string_to_array(v_word, '')) as c
+        where c <> ' ' and not v_found ? c
+      );
+      v_state := st || jsonb_build_object('found', v_found, 'over', v_over,
+        'winner', case when v_over then me else null end);
+    else
+      v_wrong := v_wrong || to_jsonb(v_letter);
+      v_over := jsonb_array_length(v_wrong) >= coalesce((st->>'maxWrong')::int, 6);
+      v_state := st || jsonb_build_object('wrong', v_wrong, 'over', v_over,
+        'winner', case when v_over then players->>0 else null end);
+    end if;
+    if v_over then
+      v_state := v_state || jsonb_build_object('reveal', v_word);
+    end if;
+
+  elsif g.kind = 'draw' then
+    v_target := sec->>'target';
+    v_answer := coalesce((sec->>'answer')::int, -1);
+    v_idx := coalesce((p_choice #>> '{}')::int, -1);
+    v_correct := v_idx = v_answer;
+    v_state := st || jsonb_build_object('guess', v_idx, 'over', true,
+      'winner', case when v_correct then me else players->>0 end,
+      'reveal', v_target);
+
+  elsif g.kind = 'forbidden' then
+    v_target := sec->>'target';
+    v_forbidden := sec->>'forbidden';
+    v_options := coalesce(st->'options', '[]'::jsonb);
+    v_idx := coalesce((p_choice #>> '{}')::int, -1);
+    if v_idx < 0 or v_idx >= jsonb_array_length(v_options) then
+      raise exception 'bad move';
+    end if;
+    if jsonb_array_length(coalesce(st->'picked', '[]'::jsonb)) < 3 then
+      raise exception 'clues not picked yet';
+    end if;
+    v_picked := v_options->>v_idx;
+    v_correct := v_picked = v_target;
+    v_state := st || jsonb_build_object('guess', v_idx, 'over', true,
+      'hitForbidden', v_picked = v_forbidden,
+      'winner', case when v_correct then me else players->>0 end,
+      'reveal', v_target);
+
+  else
+    raise exception 'this game is not checked on the server';
+  end if;
+
+  update public.games set state = v_state, status = 'finished', updated_at = now() where id = p_game;
+  return v_state;
+end;
+$$;
+
+grant select, insert, update, delete on public.game_secrets to authenticated;
+grant execute on function public.game_guess(uuid, jsonb) to authenticated;

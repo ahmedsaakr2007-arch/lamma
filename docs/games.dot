@@ -1,0 +1,18 @@
+digraph games {
+  graph [rankdir=TB, bgcolor="white", fontname="Helvetica", nodesep=0.45, ranksep=0.55];
+  node  [shape=box, style="rounded,filled", fillcolor="#fdf1f4", color="#a81d4e", fontname="Helvetica", fontsize=11, penwidth=1.2];
+  edge  [color="#a81d4e", fontname="Helvetica", fontsize=10];
+
+  open   [label="Games button next to\nthe message box"];
+  sheet  [label="Pick one of the eight games", fillcolor="#fbe3ea"];
+  row    [label="games row\n(kind, players, state)"];
+  moves  [label="game_moves rows\n(one jsonb payload per move)"];
+  rt     [label="Supabase Realtime\npushes the new move"];
+  state  [label="lib/game.dart computes\nthe state from the moves"];
+  card   [label="GameCard renders\nthat state on both phones"];
+  result [label="Result line with a real name\nand the score, pinned left to right"];
+
+  open -> sheet -> row -> moves -> rt -> state -> card;
+  card -> moves [label="next move"];
+  card -> result [label="game over"];
+}

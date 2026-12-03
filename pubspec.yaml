@@ -43,6 +43,11 @@ dependencies:
   crypto: ^3.0.8
   sqflite_common: ^2.5.17
   supabase_flutter: ^2.18.3
+  file_picker: ^13.4.1
+  url_launcher: ^6.3.3
+  record: ^7.2.0
+  audioplayers: ^6.8.1
+  cross_file: ^0.3.5+5
 
 dev_dependencies:
   flutter_test:
@@ -69,6 +74,7 @@ flutter:
 
   assets:
     - assets/sunset.jpg
+    - assets/stickers/
 
   fonts:
     - family: NotoArabic
