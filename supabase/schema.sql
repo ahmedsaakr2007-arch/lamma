@@ -554,7 +554,7 @@ begin
     if coalesce((new.state->>'abandoned')::boolean, false) then
       -- a deliberately closed game is never left open
       if new.status = 'open' then new.status := 'abandoned'; end if;
-    else
+    elsif new.status <> 'abandoned' then
       new.status := 'finished';
     end if;
   end if;
