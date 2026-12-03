@@ -475,10 +475,29 @@ begin
     raise exception 'this game is not checked on the server';
   end if;
 
-  update public.games set state = v_state, status = 'finished', updated_at = now() where id = p_game;
+  update public.games set state = v_state,
+    status = case when coalesce((v_state->>'over')::boolean, false) then 'finished' else 'open' end,
+    updated_at = now() where id = p_game;
   return v_state;
 end;
 $$;
 
 grant select, insert, update, delete on public.game_secrets to authenticated;
 grant execute on function public.game_guess(uuid, jsonb) to authenticated;
+
+-- hardening round 2 (peer security review, run after the sections above)
+-- 1. A move can only be added to a game in a conversation you belong to.
+drop policy if exists moves_insert on public.game_moves;
+create policy moves_insert on public.game_moves for insert to authenticated
+with check (
+  user_id = auth.uid()
+  and exists (select 1 from public.games g where g.id = game_id and public.is_member(g.conversation_id))
+);
+
+-- 2. game_guess is for signed-in players only; the anon role cannot call it.
+revoke execute on function public.game_guess(uuid, jsonb) from public, anon;
+grant execute on function public.game_guess(uuid, jsonb) to authenticated;
+
+-- 3. Message text size limit (4000 characters). NOT VALID keeps old rows untouched.
+alter table public.messages drop constraint if exists messages_body_len;
+alter table public.messages add constraint messages_body_len check (char_length(body) <= 4000) not valid;
