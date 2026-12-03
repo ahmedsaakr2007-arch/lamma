@@ -498,9 +498,9 @@ with check (
 revoke execute on function public.game_guess(uuid, jsonb) from public, anon;
 grant execute on function public.game_guess(uuid, jsonb) to authenticated;
 
--- 3. Message text size limit (4000 characters). NOT VALID keeps old rows untouched.
+-- 3. Message text size limit (10000 characters, as on the live database). NOT VALID keeps old rows untouched.
 alter table public.messages drop constraint if exists messages_body_len;
-alter table public.messages add constraint messages_body_len check (char_length(body) <= 4000) not valid;
+alter table public.messages add constraint messages_body_len check (char_length(body) <= 10000) not valid;
 
 -- hardening round 3 (same classes of defect, checked across the whole schema)
 -- 1. Joining a chat: only an admin of it, or the person who created it, can add members.
@@ -564,14 +564,14 @@ alter table public.profiles add constraint profiles_len check (
   and char_length(phone_e164) <= 20 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
 alter table public.conversations drop constraint if exists conversations_len;
 alter table public.conversations add constraint conversations_len check (
-  char_length(coalesce(title, '')) <= 100 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
-alter table public.reactions drop constraint if exists reactions_len;
-alter table public.reactions add constraint reactions_len check (char_length(emoji) <= 16) not valid;
+  char_length(coalesce(title, '')) <= 80 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
+alter table public.reactions drop constraint if exists reactions_emoji_len;
+alter table public.reactions add constraint reactions_emoji_len check (char_length(emoji) <= 16) not valid;
 alter table public.messages drop constraint if exists messages_media_len;
 alter table public.messages add constraint messages_media_len check (
   char_length(coalesce(media_path, '')) <= 500 and char_length(coalesce(media_mime, '')) <= 100) not valid;
-alter table public.games drop constraint if exists games_state_size;
-alter table public.games add constraint games_state_size check (octet_length(state::text) <= 100000) not valid;
+alter table public.games drop constraint if exists games_state_len;
+alter table public.games add constraint games_state_len check (octet_length(state::text) <= 100000) not valid;
 alter table public.game_moves drop constraint if exists game_moves_size;
 alter table public.game_moves add constraint game_moves_size check (octet_length(payload::text) <= 5000) not valid;
 alter table public.game_secrets drop constraint if exists game_secrets_size;
