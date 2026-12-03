@@ -501,3 +501,78 @@ grant execute on function public.game_guess(uuid, jsonb) to authenticated;
 -- 3. Message text size limit (4000 characters). NOT VALID keeps old rows untouched.
 alter table public.messages drop constraint if exists messages_body_len;
 alter table public.messages add constraint messages_body_len check (char_length(body) <= 4000) not valid;
+
+-- hardening round 3 (same classes of defect, checked across the whole schema)
+-- 1. Joining a chat: only an admin of it, or the person who created it, can add members.
+--    (Before, anyone signed in could add themselves to any chat they knew the id of.)
+drop policy if exists members_insert on public.conversation_members;
+create policy members_insert on public.conversation_members for insert to authenticated
+with check (
+  public.is_admin(conversation_id)
+  or exists (select 1 from public.conversations c where c.id = conversation_id and c.created_by = auth.uid())
+);
+
+-- 2. Receipts and reactions only on messages of chats you belong to.
+drop policy if exists receipts_write on public.message_receipts;
+create policy receipts_write on public.message_receipts for insert to authenticated with check (
+  user_id = auth.uid()
+  and exists (select 1 from public.messages m where m.id = message_id and public.is_member(m.conversation_id)));
+drop policy if exists reactions_write on public.reactions;
+create policy reactions_write on public.reactions for insert to authenticated with check (
+  user_id = auth.uid()
+  and exists (select 1 from public.messages m where m.id = message_id and public.is_member(m.conversation_id)));
+
+-- 3. A game's private answer can only be created by the player who sets it (first player of the game).
+drop policy if exists game_secrets_owner on public.game_secrets;
+drop policy if exists game_secrets_read on public.game_secrets;
+create policy game_secrets_read on public.game_secrets for select to authenticated using (owner = auth.uid());
+drop policy if exists game_secrets_insert on public.game_secrets;
+create policy game_secrets_insert on public.game_secrets for insert to authenticated with check (
+  owner = auth.uid()
+  and exists (select 1 from public.games g
+              where g.id = game_id and public.is_member(g.conversation_id)
+                and g.state->'players'->>0 = auth.uid()::text));
+drop policy if exists game_secrets_update on public.game_secrets;
+create policy game_secrets_update on public.game_secrets for update to authenticated
+  using (owner = auth.uid()) with check (owner = auth.uid());
+drop policy if exists game_secrets_delete on public.game_secrets;
+create policy game_secrets_delete on public.game_secrets for delete to authenticated using (owner = auth.uid());
+
+-- 4. Helper functions are for signed-in users only.
+revoke execute on function public.is_member(uuid) from public, anon;
+revoke execute on function public.is_admin(uuid) from public, anon;
+grant execute on function public.is_member(uuid) to authenticated;
+grant execute on function public.is_admin(uuid) to authenticated;
+
+-- 5. A game whose state says it is over is always closed, whoever wrote the state.
+create or replace function public.close_finished_game() returns trigger
+language plpgsql as $$
+begin
+  if coalesce((new.state->>'over')::boolean, false) and new.status = 'open' then
+    new.status := 'finished';
+  end if;
+  return new;
+end $$;
+drop trigger if exists games_close_finished on public.games;
+create trigger games_close_finished before update on public.games
+for each row execute function public.close_finished_game();
+
+-- 6. Length caps on the other free-text and json columns (NOT VALID: old rows are left alone).
+alter table public.profiles drop constraint if exists profiles_len;
+alter table public.profiles add constraint profiles_len check (
+  char_length(display_name) <= 60 and char_length(coalesce(status_text, '')) <= 200
+  and char_length(phone_e164) <= 20 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
+alter table public.conversations drop constraint if exists conversations_len;
+alter table public.conversations add constraint conversations_len check (
+  char_length(coalesce(title, '')) <= 100 and char_length(coalesce(avatar_url, '')) <= 500) not valid;
+alter table public.reactions drop constraint if exists reactions_len;
+alter table public.reactions add constraint reactions_len check (char_length(emoji) <= 16) not valid;
+alter table public.messages drop constraint if exists messages_media_len;
+alter table public.messages add constraint messages_media_len check (
+  char_length(coalesce(media_path, '')) <= 500 and char_length(coalesce(media_mime, '')) <= 100) not valid;
+alter table public.games drop constraint if exists games_state_size;
+alter table public.games add constraint games_state_size check (octet_length(state::text) <= 100000) not valid;
+alter table public.game_moves drop constraint if exists game_moves_size;
+alter table public.game_moves add constraint game_moves_size check (octet_length(payload::text) <= 5000) not valid;
+alter table public.game_secrets drop constraint if exists game_secrets_size;
+alter table public.game_secrets add constraint game_secrets_size check (octet_length(payload::text) <= 5000) not valid;
