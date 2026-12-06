@@ -7,7 +7,6 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationError;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lamma/api.dart';
-import 'package:lamma/e2e.dart';
 import 'package:lamma/e2e_session.dart';
 import 'package:lamma/local_copy.dart';
 import 'package:supabase/supabase.dart';

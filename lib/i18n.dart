@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'numerals.dart';
+
 /// Two languages, Arabic first because that is how the app opens for Ahmed.
 /// Every string lives here so nothing is hard-coded in a widget.
 
@@ -10,6 +12,42 @@ class Strings {
 
   static const _ar = <String, String>{
     'app': 'لمّة',
+    'and': ' و ',
+    'sysGroupCreated': '{actor} أنشأ المجموعة',
+    'sysMemberAdded': '{actor} ضاف {targets}',
+    'sysMemberLeft': '{actor} خرج من المجموعة',
+    'sysMemberRemoved': '{actor} شال {targets}',
+    'sysAdminPromoted': '{actor} خلّى {targets} أدمن',
+    'sysAdminDismissed': '{actor} شال الإدارة من {targets}',
+    'sysGroupRenamed': '{actor} غيّر اسم المجموعة لـ «{to}»',
+    'sysGroupIcon': '{actor} غيّر صورة المجموعة',
+    'sysTimerChanged': '{actor} غيّر مؤقت الرسائل',
+    'close': 'إغلاق',
+    'review': 'مراجعة',
+    'joinRequests': 'طلبات انضمام',
+    'requestsCount': 'طلبات انضمام ({n})',
+    'approve': 'قبول',
+    'reject': 'رفض',
+    'inviteLink': 'رابط الدعوة',
+    'inviteCode': 'كود الدعوة',
+    'joinWithInvite': 'الانضمام بكود الدعوة',
+    'inviteHint': 'الصق كود الدعوة هنا',
+    'requestSent': 'طلبك اتبعت، مستني موافقة الأدمن',
+    'requestApproved': 'تمت الموافقة، بقيت عضو في المجموعة',
+    'requestRejected': 'الأدمن رفض طلبك',
+    'openGroup': 'افتح المجموعة',
+    'noRequests': 'مفيش طلبات',
+    'requestDecided': 'تم',
+    'approveMembers': 'موافقة الأدمن على الانضمام',
+    'approveMembersHint': 'الأعضاء الجدد يستنوا موافقة الأدمن قبل ما يدخلوا',
+    'errInviteNotFound': 'كود الدعوة مش موجود',
+    'errInviteExpired': 'صلاحية كود الدعوة خلصت',
+    'errInviteRevoked': 'كود الدعوة ده اتلغى',
+    'errInviteExhausted': 'كود الدعوة ده استخدم قبل كده',
+    'errInviteEmpty': 'اكتب كود الدعوة الأول',
+    'errRequestPending': 'عندك طلب انضمام مستني الموافقة',
+    'errGroupFull': 'المجموعة وصلت للحد الأقصى',
+    'errGroupClosed': 'المجموعة مقفولة',
     'tagline': 'دردشة وألعاب مع أصحابك',
     'signIn': 'تسجيل الدخول',
     'signUp': 'حساب جديد',
@@ -22,7 +60,9 @@ class Strings {
     'demoAccounts': 'حسابات للتجربة',
     'chats': 'المحادثات',
     'noChats': 'مفيش محادثات لسه',
-    'newChat': 'محادثة جديدة',
+    'chatsTab': 'المحادثات',
+    'emptyHint': 'دوس على الزر اللي تحت وابدا محادثة مع صاحبك',
+    'pickChat': 'اختار محادثة',
     'settings': 'الإعدادات',
     'language': 'اللغة',
     'theme': 'المظهر',
@@ -46,10 +86,13 @@ class Strings {
     'oldAccount': 'عندي حساب قديم بالرقم',
     'emailAccount': 'دخول بالإيميل',
     'installApp': 'نزّل تطبيق أندرويد',
+    'iosInstallHint': 'لتثبيت لمّة على الآيفون: زرار المشاركة في سفاري، بعدين «إضافة إلى الشاشة الرئيسية».',
+    'iosAndroidOnly': 'تنزيل التطبيق للأندرويد بس. على الآيفون استخدم الموقع من هنا.',
     'aboutLink': 'عن لمّة والخصوصية',
     'emailTaken': 'الإيميل ده مسجل قبل كده',
     'confirmFirst': 'أكّد الإيميل الأول من الرسالة اللي وصلتك',
     'tryLater': 'محاولات كتير، جرّب بعد شوية',
+    'samePassword': 'اختار كلمة سر مختلفة عن القديمة',
     'exportCopy': 'تصدير محادثاتي',
     'exportCopyBody': 'احفظ نسخة من محادثاتك في ملف. الملف مش مشفّر، واللي يفتح جهازك يقدر يقراه، ومسح النسخة من الموبايل مش بيمسحه.',
     'exportDone': 'اتحفظ الملف',
@@ -74,14 +117,37 @@ class Strings {
     'newGame': 'لعبة جديدة',
     'gameInvite': '{name} عزمك على إكس-أو',
     'wrongCredentials': 'الإيميل أو كلمة السر غلط',
+    'signupClosed': 'التسجيل مقفول لحد الإطلاق. لو عندك حساب، سجّل دخولك عادي.',
     'shortPassword': 'كلمة السر ٨ حروف على الأقل',
     'missingName': 'اكتب اسمك',
     'ok': 'تمام',
+    'forgotPw': 'نسيت كلمة السر؟',
+    'backToLogin': 'رجوع لتسجيل الدخول',
+    'resetTitle': 'كلمة سر جديدة',
+    'resetBody': 'اختار كلمة سر جديدة لحسابك (٨ حروف على الأقل).',
+    'newPassword': 'كلمة السر الجديدة',
+    'newPasswordAgain': 'اكتب كلمة السر تاني',
+    'passMismatch': 'كلمتين السر مش زي بعض',
+    'savePassword': 'حفظ كلمة السر',
+    'changePassword': 'تغيير كلمة السر',
+    'currentPassword': 'كلمة السر الحالية',
+    'passwordChanged': 'اتغيرت كلمة السر',
+    'wrongCurrentPassword': 'كلمة السر الحالية غلط',
+    'changePhrase': 'تغيير عبارة السر',
+    'currentPhrase': 'عبارة السر الحالية',
+    'newPhrase': 'عبارة السر الجديدة (١٠ حروف على الأقل)',
+    'phraseChanged': 'اتغيرت عبارة السر',
+    'wrongPhrase': 'عبارة السر الحالية غلط',
+    'phraseShort': 'عبارة السر ١٠ حروف على الأقل',
     'cancel': 'إلغاء',
     'badPhone': 'اكتب رقم موبايل صحيح',
     'badCode': 'الكود غلط، راجع الرسالة',
     'codeExpired': 'الكود انتهى، اطلب كود جديد',
+    'codeLocked': 'الكود اتقفل، اطلب كود جديد',
     'codeSent': 'بعتنا كود من ٦ أرقام على {email}. اكتبه هنا. لو الإيميل غلط مش هيوصل حاجة.',
+    'spamHint': 'مش لاقي الكود؟ بص في مجلد السبام.',
+    'resend': 'ابعت الكود تاني',
+    'resendIn': 'ابعت تاني بعد {s} ثانية',
     'codeLabel': 'الكود',
     'sendCode': 'ابعت الكود',
     'confirmCode': 'تأكيد',
@@ -95,6 +161,7 @@ class Strings {
     'updateTitle': 'فيه نسخة جديدة من لمّة',
     'updateBody': 'نزّل النسخة الجديدة من الموقع وثبّتها فوق القديمة. محادثاتك مش هتتمسح.',
     'updateNow': 'تحميل',
+    'updateBar': 'فيه تحديث جديد. دوس هنا للتحديث.',
     'later': 'بعدين',
     'online': 'متصل',
     'forward': 'تحويل',
@@ -112,6 +179,45 @@ class Strings {
     'trivia': 'أسئلة وأجوبة',
     'drawGuess': 'ارسم وخمّن',
     'forbiddenWord': 'الكلمة الممنوعة',
+    'connectFour': 'أربعة في صف',
+    'dotsBoxes': 'نقط وصناديق',
+    'rpsls': 'حجرة ورقة مقص سحلية سبوك',
+    'hol': 'أعلى ولا أقل',
+    'wordChain': 'سلسلة الكلمات',
+    'emojiGuess': 'خمّن الإيموجي',
+    'storyRelay': 'حكاية بالتبادل',
+    'twentyQuestions': 'عشرين سؤال',
+    'lizard': 'سحلية',
+    'spock': 'سبوك',
+    'higher': 'أعلى',
+    'lower': 'أقل',
+    'pickMove': 'اختار حركتك',
+    'lastRound': 'الجولة اللي فاتت: {result}',
+    'lastCards': 'الكروت: {a} و {b}',
+    'startWith': 'ابدأ بحرف {letter}',
+    'holAsk': 'أعلى ولا أقل من {n}؟',
+    'yourGuessRight': 'تخمينك «{guess}» صح',
+    'yourGuessWrong': 'تخمينك «{guess}» غلط',
+    'answerNow': 'جاوب السؤال: أيوه ولا لأ؟',
+    'wordTooShort': 'الكلمة قصيرة، اكتب كلمة من حرفين على الأقل',
+    'wordArabicOnly': 'اكتب الكلمة بحروف عربية',
+    'wordUsed': 'الكلمة دي اتقالت قبل كده',
+    'wordNotWord': 'الكلمة دي مش موجودة في القاموس، جرّب كلمة تانية',
+    'wordStartsWith': 'الكلمة لازم تبدأ بحرف {letter}',
+    'wordHint': 'اكتب كلمة',
+    'guessHint': 'اكتب تخمينك',
+    'lineHint': 'اكتب جملة',
+    'questionHint': 'اسأل سؤال',
+    'answerYes': 'أيوه',
+    'answerNo': 'لأ',
+    'answerIs': 'الإجابة: {answer}',
+    'questionsAsked': 'الأسئلة',
+    'storyDone': 'الحكاية خلصت',
+    'storySummary': 'حكاية مشتركة: {n} جمل',
+    'storyNew': 'حكاية جديدة',
+    'lockedTry': 'جرّبت كتير. استنى {s} ثانية وحاول تاني',
+    'badFileType': 'نوع الملف ده مش مسموح',
+    'storyBy': '{name}: {n}',
     'pickClues': 'اختار ٣ كلمات تساعد صاحبك',
     'forbiddenHit': 'دي الكلمة الممنوعة',
     'drawYourWord': 'الكلمة بتاعتك: {word}',
@@ -146,9 +252,30 @@ class Strings {
     'e2eUnlockBody': 'اكتب عبارة السر بتاعتك عشان تفتح رسايلك على الجهاز ده.',
     'e2eUnlock': 'فتح',
     'e2eWrong': 'العبارة غلط',
+    'updateBlockTitle': 'لازم تحدّث لمة',
+    'updateBlockBody': 'النسخة اللي عندك قديمة ومش بتقدر تبعت ولا تقرا الرسايل المشفرة. نزّل النسخة الجديدة وكمّل.',
+    'updateBlockBodyWeb': 'النسخة اللي عندك قديمة ومش بتقدر تبعت ولا تقرا الرسايل المشفرة. حدّث الصفحة عشان تاخد النسخة الجديدة.',
+    'updateBlockReload': 'حدّث الصفحة',
+    'updateBlockDo': 'نزّل التحديث',
     'e2eForgot': 'نسيت العبارة',
-    'e2eResetBody': 'هنعمل مفاتيح جديدة بعبارة جديدة. رسايلك القديمة هتفضل مقفولة عندك لحد ما حد من المحادثة يفتحها ويبعتلك المفتاح تاني.',
-    'e2eResetDo': 'مفاتيح جديدة',
+    'e2eResetBody': 'هنعمل مفاتيح جديدة بعبارة جديدة. الرسايل القديمة هتفضل مقفولة لحد ما حد من المحادثة يفتحها ويبعتهالك تاني. لو محدش بعتهالك ومش معاك كود الاسترجاع، مش هتقدر تقراها تاني.',
+    'e2eResetDo': 'اعمل مفاتيح جديدة',
+    'e2eHaveCode': 'عندي كود الاسترجاع',
+    'e2eNoCode': 'معنديش، أعمل مفاتيح جديدة',
+    'e2eCodeTitle': 'كود الاسترجاع',
+    'e2eCodeBody': 'الكود ده هو طريقتك الوحيدة ترجع لرسايلك لو نسيت عبارة السر. اكتبه في مكان أمين. مش هنقدر نجيبه لك تاني.',
+    'e2eCodeBodyReset': 'دي مفاتيح جديدة، ومعاها كود استرجاع جديد. الكود القديم مبقاش شغال. اكتب الجديد في مكان أمين. مش هنقدر نجيبه لك تاني.',
+    'e2eCodeLost': 'لو ضاع الكود ونسيت العبارة، الرسايل القديمة مش هتتفتح تاني.',
+    'e2eCodeSaved': 'كتبته في مكان أمين',
+    'e2eCodeAgain': 'اكتب الكود تاني عشان نتأكد إنه معاك.',
+    'e2eCodeConfirm': 'تأكيد',
+    'e2eCodeMismatch': 'الكود مش مطابق. بص على اللي كتبته وجرب تاني.',
+    'e2eRecoverTitle': 'استرجاع الحساب',
+    'e2eRecoverBody': 'اكتب الكود وعبارة سر جديدة، وكل رسايلك هتفتح زي الأول.',
+    'e2eRecoverCode': 'كود الاسترجاع',
+    'e2eRecoverDo': 'استرجع',
+    'e2eRecoverWrong': 'الكود مش صح. اتأكد منه وجرب تاني.',
+    'e2eNoRecovery': 'الحساب ده ملهوش كود استرجاع.',
     'e2eBack': 'رجوع',
     'e2eFail': 'حصلت مشكلة، جرّب تاني',
     'cannotOpen': 'رسالة مقفولة، مستنية المفتاح',
@@ -167,7 +294,9 @@ class Strings {
     'gameSnippet': 'لعبة: {name}',
     'gameClosed': 'اللعبة اتقفلت',
     'gameOver': 'اللعبة خلصت',
-    'endGame': 'اقفل اللعبة',
+    'endGame': 'إنهاء اللعبة',
+    'timeUpYou': 'خلص وقتك',
+    'timeUpOther': 'خلص وقت الخصم',
     'pickOpponent': 'العب مع مين؟',
     'watching': 'بتتفرج على اللعبة: {who}',
     'memberCount': '{n} أعضاء',
@@ -175,6 +304,13 @@ class Strings {
     'phone': 'رقم الموبايل',
     'phoneHint': '01xxxxxxxxx',
     'addByNumber': 'ابدأ محادثة باسم مستخدم',
+    'addPerson': 'إضافة صديق',
+    'joinGroup': 'الانضمام إلى مجموعة',
+    'newGroupOption': 'مجموعة جديدة',
+    'addMemberToGroup': 'إضافة عضو',
+    'searchGroupHint': 'ابحث باسم المجموعة',
+    'noGroupsFound': 'مفيش مجموعة بالاسم ده',
+    'join': 'انضمام',
     'numberNotFound': 'الرقم ده مش مسجل عندنا',
     'inviteTitle': 'مفيش حساب باسم المستخدم ده',
     'inviteBody': 'ابعتله دعوة',
@@ -190,10 +326,10 @@ class Strings {
     'unpin': 'إلغاء التثبيت',
     'mute': 'كتم',
     'unmute': 'إلغاء الكتم',
-    'newGroup': 'جروب جديد',
+    'newGroup': 'إنشاء مجموعة',
     'groupName': 'اسم الجروب',
     'members': 'الأعضاء',
-    'admin': 'مشرف',
+    'admin': 'أدمن',
     'creator': 'المنشئ',
     'makeAdmin': 'خليه مشرف',
     'demoteAdmin': 'شيل الإشراف',
@@ -203,6 +339,13 @@ class Strings {
     'groupClosed': 'الجروب مقفول، مفيش رسائل جديدة',
     'somethingWrong': 'حصلت مشكلة، جرّب تاني',
     'leave': 'خروج',
+    'errorLog': 'سجل الأخطاء',
+    'errorLogBody': '{n} مشكلة اتسجلت على الجهاز',
+    'copyLog': 'انسخ',
+    'clearLog': 'امسح',
+    'logEmpty': 'مفيش أخطاء متسجلة.',
+    'logCopied': 'اتنسخ',
+    'rateLimited': 'السيرفر مشغول، استنى {n} ثانية وحاول تاني',
     'about': 'عن التطبيق',
     'aboutBody': 'التسجيل بالموبايل والإيميل، وبنبعت كود على الإيميل لازم تكتبه. رقم الموبايل بتكتبه بنفسك ومش بنتأكد منه. أي حساب مسجل يقدر يقرأ بيانات الحسابات التانية (الاسم واسم المستخدم والصورة)، فمتكتبش حاجة خاصة في اسمك.\nالملصقات: Noto Animated Emoji من جوجل، رخصة CC BY 4.0.',
     'profile': 'الملف الشخصي',
@@ -212,10 +355,71 @@ class Strings {
     'yesterday': 'امبارح',
     'attach': 'مرفق',
     'you': 'أنت',
+    'newChat': 'محادثة جديدة',
+    'searchContacts': 'ابحث باسم المستخدم',
+    'noUserFound': 'مفيش مستخدم بالاسم ده',
+    'startChatWith': 'ابدأ محادثة مع @{name}',
+    'selectMembers': 'اختار الأعضاء',
+    'next': 'التالي',
+    'groupNameOptional': 'اسم المجموعة (اختياري)',
+    'createGroup': 'إنشاء المجموعة',
+    'exitGroup': 'خروج من المجموعة',
+    'addMembers': 'إضافة أعضاء',
+    'confirmRemove': 'تشيل {name} من المجموعة؟',
+    'confirmPromote': 'تخلّي {name} أدمن؟',
+    'confirmDemote': 'تشيل {name} من الأدمن؟',
+    'confirmExit': 'تخرج من المجموعة؟',
+    'joinedGroup': 'انضممت للمجموعة',
+    'alreadyMember': 'أنت عضو في المجموعة دي بالفعل',
+    'alreadyInGroup': 'موجود في المجموعة بالفعل',
+    'searchByUsername': 'ابحث باسم المستخدم عشان تضيف حد',
+    'moveFailed': 'الحركة ما وصلتش، جرّب تاني',
+    'groupInfo': 'معلومات المجموعة',
+    'noGroupsYet': 'مفيش مجموعات لسه',
+    'contacts': 'الأصدقاء',
+    'confirm': 'تأكيد',
+    'groups': 'المجموعات',
+    'group': 'مجموعة',
   };
 
   static const _en = <String, String>{
     'app': 'Lamma',
+    'and': ' and ',
+    'sysGroupCreated': '{actor} created the group',
+    'sysMemberAdded': '{actor} added {targets}',
+    'sysMemberLeft': '{actor} left the group',
+    'sysMemberRemoved': '{actor} removed {targets}',
+    'sysAdminPromoted': '{actor} made {targets} an admin',
+    'sysAdminDismissed': '{actor} removed admin rights from {targets}',
+    'sysGroupRenamed': '{actor} renamed the group to "{to}"',
+    'sysGroupIcon': '{actor} changed the group photo',
+    'sysTimerChanged': '{actor} changed the message timer',
+    'close': 'Close',
+    'review': 'Review',
+    'joinRequests': 'Join requests',
+    'requestsCount': 'Join requests ({n})',
+    'approve': 'Approve',
+    'reject': 'Reject',
+    'inviteLink': 'Invite link',
+    'inviteCode': 'Invite code',
+    'joinWithInvite': 'Join with an invite code',
+    'inviteHint': 'Paste the invite code here',
+    'requestSent': 'Request sent, waiting for an admin',
+    'requestApproved': 'Approved, you are in the group',
+    'requestRejected': 'An admin rejected your request',
+    'openGroup': 'Open the group',
+    'noRequests': 'No requests',
+    'requestDecided': 'Done',
+    'approveMembers': 'Admin approval to join',
+    'approveMembersHint': 'New members wait for an admin before they get in',
+    'errInviteNotFound': 'That invite code does not exist',
+    'errInviteExpired': 'That invite code has expired',
+    'errInviteRevoked': 'That invite code was cancelled',
+    'errInviteExhausted': 'That invite code was already used up',
+    'errInviteEmpty': 'Enter the invite code first',
+    'errRequestPending': 'You already have a request waiting for approval',
+    'errGroupFull': 'This group is full',
+    'errGroupClosed': 'This group is closed',
     'tagline': 'Chat and play with your friends',
     'signIn': 'Sign in',
     'signUp': 'Create account',
@@ -228,7 +432,9 @@ class Strings {
     'demoAccounts': 'Demo accounts',
     'chats': 'Chats',
     'noChats': 'No chats yet',
-    'newChat': 'New chat',
+    'chatsTab': 'Chats',
+    'emptyHint': 'Tap the button below and start a chat with a friend',
+    'pickChat': 'Pick a chat',
     'settings': 'Settings',
     'language': 'Language',
     'theme': 'Theme',
@@ -252,10 +458,13 @@ class Strings {
     'oldAccount': 'I have an old account (phone number)',
     'emailAccount': 'Sign in with email',
     'installApp': 'Get the Android app',
+    'iosInstallHint': 'To install Lamma on iPhone: tap Share in Safari, then Add to Home Screen.',
+    'iosAndroidOnly': 'The app download is for Android only. On iPhone, just use the site here.',
     'aboutLink': 'About Lamma and privacy',
     'emailTaken': 'That email is already registered',
     'confirmFirst': 'Confirm your email first using the mail we sent',
     'tryLater': 'Too many attempts, try again later',
+    'samePassword': 'Choose a different password from the old one',
     'exportCopy': 'Export my chats',
     'exportCopyBody': 'Save your chats to a file. The file is not encrypted: anyone with your device can read it, and erasing the phone copy does not delete it.',
     'exportDone': 'File saved',
@@ -280,14 +489,37 @@ class Strings {
     'newGame': 'New game',
     'gameInvite': '{name} invited you to tic-tac-toe',
     'wrongCredentials': 'Wrong email or password',
+    'signupClosed': 'Sign-up is closed until launch. If you have an account, sign in as usual.',
     'shortPassword': 'Password must be at least 8 characters',
     'missingName': 'Enter your name',
     'ok': 'OK',
+    'forgotPw': 'Forgot your password?',
+    'backToLogin': 'Back to sign in',
+    'resetTitle': 'New password',
+    'resetBody': 'Choose a new password for your account (at least 8 characters).',
+    'newPassword': 'New password',
+    'newPasswordAgain': 'Type the password again',
+    'passMismatch': 'The two passwords do not match',
+    'savePassword': 'Save password',
+    'changePassword': 'Change password',
+    'currentPassword': 'Current password',
+    'passwordChanged': 'Password changed',
+    'wrongCurrentPassword': 'The current password is wrong',
+    'changePhrase': 'Change secret phrase',
+    'currentPhrase': 'Current secret phrase',
+    'newPhrase': 'New secret phrase (at least 10 characters)',
+    'phraseChanged': 'Secret phrase changed',
+    'wrongPhrase': 'The current secret phrase is wrong',
+    'phraseShort': 'The secret phrase needs at least 10 characters',
     'cancel': 'Cancel',
     'badPhone': 'Enter a valid phone number',
     'badCode': 'Wrong code, check the mail',
     'codeExpired': 'The code expired, ask for a new one',
+    'codeLocked': 'The code is locked, request a new one',
     'codeSent': 'We sent a 6 digit code to {email}. Type it here. If the email is wrong, nothing arrives.',
+    'spamHint': 'No code? Check your spam folder.',
+    'resend': 'Send the code again',
+    'resendIn': 'Send again in {s}s',
     'codeLabel': 'Code',
     'sendCode': 'Send code',
     'confirmCode': 'Confirm',
@@ -301,6 +533,7 @@ class Strings {
     'updateTitle': 'A new version of Lamma is ready',
     'updateBody': 'Download the new version from the site and install it over the old one. Your chats stay.',
     'updateNow': 'Download',
+    'updateBar': 'A new update is ready. Tap here to update.',
     'later': 'Later',
     'online': 'online',
     'forward': 'Forward',
@@ -318,6 +551,45 @@ class Strings {
     'trivia': 'Trivia',
     'drawGuess': 'Draw and guess',
     'forbiddenWord': 'Forbidden word',
+    'connectFour': 'Connect four',
+    'dotsBoxes': 'Dots and boxes',
+    'rpsls': 'Rock paper scissors lizard Spock',
+    'hol': 'Higher or lower',
+    'wordChain': 'Word chain',
+    'emojiGuess': 'Emoji guess',
+    'storyRelay': 'Story relay',
+    'twentyQuestions': 'Twenty questions',
+    'lizard': 'Lizard',
+    'spock': 'Spock',
+    'higher': 'Higher',
+    'lower': 'Lower',
+    'pickMove': 'Pick your move',
+    'lastRound': 'Last round: {result}',
+    'lastCards': 'Cards: {a} and {b}',
+    'startWith': 'Start with the letter {letter}',
+    'holAsk': 'Higher or lower than {n}?',
+    'yourGuessRight': 'Your guess "{guess}" was right',
+    'yourGuessWrong': 'Your guess "{guess}" was wrong',
+    'answerNow': 'Answer the question: yes or no?',
+    'wordTooShort': 'That word is too short, use two letters or more',
+    'wordArabicOnly': 'Write the word in Arabic letters',
+    'wordUsed': 'That word was already used',
+    'wordNotWord': 'That word is not in the dictionary, try another',
+    'wordStartsWith': 'The word has to start with {letter}',
+    'wordHint': 'Type a word',
+    'guessHint': 'Type your guess',
+    'lineHint': 'Write a sentence',
+    'questionHint': 'Ask a question',
+    'answerYes': 'Yes',
+    'answerNo': 'No',
+    'answerIs': 'Answer: {answer}',
+    'questionsAsked': 'Questions',
+    'storyDone': 'The story is done',
+    'storySummary': 'A shared story: {n} lines',
+    'storyNew': 'New story',
+    'lockedTry': 'Too many tries. Wait {s} seconds and try again',
+    'badFileType': 'This file type is not allowed',
+    'storyBy': '{name}: {n}',
     'pickClues': 'Pick three clue words',
     'forbiddenHit': 'That was the forbidden word',
     'drawYourWord': 'Your word: {word}',
@@ -352,9 +624,30 @@ class Strings {
     'e2eUnlockBody': 'Type your passphrase to open your messages on this device.',
     'e2eUnlock': 'Unlock',
     'e2eWrong': 'Wrong passphrase',
+    'updateBlockTitle': 'Update Lamma',
+    'updateBlockBody': 'This copy is too old to send or read encrypted messages. Install the new version to continue.',
+    'updateBlockBodyWeb': 'This copy is too old to send or read encrypted messages. Reload the page to get the new version.',
+    'updateBlockReload': 'Reload the page',
+    'updateBlockDo': 'Download the update',
     'e2eForgot': 'I forgot it',
-    'e2eResetBody': 'New keys are made with a new passphrase. Your old messages stay locked for you until someone in the chat opens it and sends you the key again.',
+    'e2eResetBody': 'New keys are made with a new passphrase. Your old messages stay locked until someone in the chat opens it and sends you the key again. If nobody sends it and you do not have your recovery code, you will not be able to read them again.',
     'e2eResetDo': 'Make new keys',
+    'e2eHaveCode': 'I have my recovery code',
+    'e2eNoCode': 'I do not have it, make new keys',
+    'e2eCodeTitle': 'Your recovery code',
+    'e2eCodeBody': 'This is the only way back to your messages if you forget your passphrase. Write it down somewhere safe. We cannot show it to you again.',
+    'e2eCodeBodyReset': 'These are new keys, with a new recovery code. The old code no longer works. Write the new one down somewhere safe. We cannot show it to you again.',
+    'e2eCodeLost': 'If the code is lost and the passphrase is forgotten, the old messages cannot be opened again.',
+    'e2eCodeSaved': 'I have written it down',
+    'e2eCodeAgain': 'Type it back so we know you have it.',
+    'e2eCodeConfirm': 'Confirm',
+    'e2eCodeMismatch': 'That does not match. Check what you wrote down and try again.',
+    'e2eRecoverTitle': 'Recover your account',
+    'e2eRecoverBody': 'Enter your code and a new passphrase, and all your messages open as before.',
+    'e2eRecoverCode': 'Recovery code',
+    'e2eRecoverDo': 'Recover',
+    'e2eRecoverWrong': 'That code is not right. Check it and try again.',
+    'e2eNoRecovery': 'This account has no recovery code.',
     'e2eBack': 'Back',
     'e2eFail': 'Something went wrong, try again',
     'cannotOpen': 'Locked message, waiting for the key',
@@ -374,13 +667,21 @@ class Strings {
     'gameClosed': 'Game closed',
     'gameOver': 'Game over',
     'endGame': 'End game',
+    'timeUpYou': 'Your time ran out',
+    'timeUpOther': 'Their time ran out',
     'pickOpponent': 'Play with whom?',
     'watching': 'You are watching this game: {who}',
-    'memberCount': '{n} members',
     'notRegistered': 'Usernames not found: {numbers}',
     'phone': 'Phone number',
     'phoneHint': '01xxxxxxxxx',
     'addByNumber': 'Start a chat by username',
+    'addPerson': 'Add a friend',
+    'joinGroup': 'Join a group',
+    'newGroupOption': 'New group',
+    'addMemberToGroup': 'Add member',
+    'searchGroupHint': 'Search by group name',
+    'noGroupsFound': 'No group with that name',
+    'join': 'Join',
     'numberNotFound': 'That number has no account',
     'inviteTitle': 'No account with that username',
     'inviteBody': 'Send an invite',
@@ -391,12 +692,11 @@ class Strings {
     'lastSeen': 'last seen {when}',
     'search': 'Search',
     'searchInChat': 'Search this chat',
-    'noResults': 'Nothing found',
     'pin': 'Pin',
     'unpin': 'Unpin',
     'mute': 'Mute',
     'unmute': 'Unmute',
-    'newGroup': 'New group',
+    'newGroup': 'Create a group',
     'groupName': 'Group name',
     'members': 'Members',
     'admin': 'Admin',
@@ -409,6 +709,13 @@ class Strings {
     'groupClosed': 'This group is closed, no new messages',
     'somethingWrong': 'Something went wrong, try again',
     'leave': 'Leave',
+    'errorLog': 'Error log',
+    'errorLogBody': '{n} problems recorded on this device',
+    'copyLog': 'Copy',
+    'clearLog': 'Clear',
+    'logEmpty': 'No errors recorded.',
+    'logCopied': 'Copied',
+    'rateLimited': 'The server is busy, wait {n}s and try again',
     'about': 'About',
     'aboutBody': 'Sign-up uses your phone and email, and a code sent to the email must be entered. The phone number is typed by you and is not verified. Any signed-in account can read the profile list (name, username, photo), so do not put anything private in your name.\nStickers: Noto Animated Emoji by Google, CC BY 4.0.',
     'profile': 'Profile',
@@ -418,6 +725,33 @@ class Strings {
     'yesterday': 'Yesterday',
     'attach': 'Attach',
     'you': 'You',
+    'newChat': 'New chat',
+    'searchContacts': 'Search by username',
+    'noUserFound': 'No user with that username',
+    'startChatWith': 'Start a chat with @{name}',
+    'selectMembers': 'Select members',
+    'next': 'Next',
+    'groupNameOptional': 'Group name (optional)',
+    'createGroup': 'Create group',
+    'memberCount': '{n} members',
+    'exitGroup': 'Exit group',
+    'addMembers': 'Add members',
+    'confirmRemove': 'Remove {name} from the group?',
+    'confirmPromote': 'Make {name} an admin?',
+    'confirmDemote': 'Remove {name} as admin?',
+    'confirmExit': 'Leave this group?',
+    'joinedGroup': 'Joined the group',
+    'alreadyMember': 'You are already a member of this group',
+    'alreadyInGroup': 'Already in the group',
+    'searchByUsername': 'Search by username to add someone',
+    'moveFailed': 'That move did not go through, try again',
+    'noResults': 'Nothing found',
+    'groupInfo': 'Group info',
+    'noGroupsYet': 'No groups yet',
+    'contacts': 'People',
+    'confirm': 'Confirm',
+    'groups': 'Groups',
+    'group': 'Group',
   };
 
   String get locale => isArabic ? 'ar' : 'en';
@@ -426,6 +760,94 @@ class Strings {
     var text = (isArabic ? _ar : _en)[key] ?? key;
     values?.forEach((k, v) => text = text.replaceAll('{$k}', v));
     return text;
+  }
+
+  /// "4 tries left" with the right Arabic counting word: 1 محاولة, 2 محاولتين,
+  /// 3-10 محاولات, and محاولة again from 11 up.
+  String badCodeLeft(int n) {
+    if (!isArabic) {
+      return 'Wrong code. $n ${n == 1 ? 'try' : 'tries'} left before the code is locked.';
+    }
+    String word;
+    if (n == 2) {
+      word = 'محاولتين';
+    } else if (n >= 3 && n <= 10) {
+      word = 'محاولات';
+    } else {
+      word = 'محاولة';
+    }
+    final count = (n == 1 || n == 2) ? '' : '$n ';
+    return 'الكود غلط. فاضل $count$word قبل ما الكود يتقفل.';
+  }
+
+  /// "5 problems recorded on this device" with the same counting rule as
+  /// [badCodeLeft]: 1 مشكلة, 2 مشكلتين, 3-10 مشكلات, then مشكلة again from 11 up.
+  String errorLogCount(int n) {
+    final d = lamDigitsFor('$n', arabic: isArabic);
+    if (!isArabic) {
+      if (n == 0) return 'No problems recorded on this device';
+      return '$d ${n == 1 ? 'problem' : 'problems'} recorded on this device';
+    }
+    if (n == 0) return 'مفيش مشاكل اتسجلت على الجهاز';
+    if (n == 1) return 'مشكلة واحدة اتسجلت على الجهاز';
+    if (n == 2) return 'مشكلتين اتسجلت على الجهاز';
+    final word = (n >= 3 && n <= 10) ? 'مشكلات' : 'مشكلة';
+    return '$d $word اتسجلت على الجهاز';
+  }
+
+  /// "First to 5 points" with the same counting rule as [badCodeLeft]:
+  /// 1 نقطة, 2 نقطتين, 3-10 نقاط, then نقطة again from 11 up.
+  String holTarget(int n) {
+    if (!isArabic) {
+      return 'First to $n ${n == 1 ? 'point' : 'points'}';
+    }
+    String word;
+    if (n == 2) {
+      word = 'نقطتين';
+    } else if (n >= 3 && n <= 10) {
+      word = 'نقاط';
+    } else {
+      word = 'نقطة';
+    }
+    final count = (n == 1 || n == 2) ? '' : '$n ';
+    return 'أول واحد يوصل $count$word';
+  }
+
+  /// "2 عضوين", not "2 أعضاء": 1 عضو واحد, 2 عضوين, 3-10 أعضاء, 11+ عضو.
+  String membersLabel(int n) {
+    final d = lamDigitsFor('$n', arabic: isArabic);
+    if (!isArabic) return n == 1 ? '1 member' : '$d members';
+    if (n == 1) return 'عضو واحد';
+    if (n == 2) return 'عضوين';
+    if (n >= 3 && n <= 10) return '$d أعضاء';
+    return '$d عضو';
+  }
+
+  /// "wait 8 seconds" with the same counting rule as [badCodeLeft]:
+  /// 1 ثانية, 2 ثانيتين, 3-10 ثواني, then ثانية again from 11 up.
+  String _secondsPhrase(int n) {
+    final d = lamDigitsFor('$n', arabic: isArabic);
+    if (n == 1) return 'ثانية واحدة';
+    if (n == 2) return 'ثانيتين';
+    final word = (n >= 3 && n <= 10) ? 'ثواني' : 'ثانية';
+    return '$d $word';
+  }
+
+  String resendInText(int s) => isArabic ? 'ابعت تاني بعد ${_secondsPhrase(s)}' : 'Send again in ${s}s';
+
+  String rateLimitedText(int n) => isArabic
+      ? 'السيرفر مشغول، استنى ${_secondsPhrase(n)} وحاول تاني'
+      : 'The server is busy, wait ${n}s and try again';
+
+  /// "حكاية مشتركة: 3 جمل", same counting rule: 1 جملة, 2 جملتين, 3-10 جمل,
+  /// then جملة again from 11 up.
+  String storyCountText(int n) {
+    final d = lamDigitsFor('$n', arabic: isArabic);
+    if (!isArabic) return 'A shared story: $d lines';
+    if (n == 1) return 'حكاية مشتركة: جملة واحدة';
+    if (n == 2) return 'حكاية مشتركة: جملتين';
+    final word = (n >= 3 && n <= 10) ? 'جمل' : 'جملة';
+    return 'حكاية مشتركة: $d $word';
   }
 }
 
@@ -455,4 +877,15 @@ class StringsScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(StringsScope oldWidget) => oldWidget.strings.isArabic != strings.isArabic;
+}
+
+/// An error kept as its key (plus a count when it needs one) instead of a
+/// finished sentence, so switching language re-renders it in the new one.
+class ErrMsg {
+  const ErrMsg(this.key, {this.n});
+
+  final String key;
+  final int? n;
+
+  String text(Strings s) => key == 'badCodeLeft' && n != null ? s.badCodeLeft(n!) : s(key);
 }

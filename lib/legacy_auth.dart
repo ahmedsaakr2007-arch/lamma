@@ -2,9 +2,9 @@
 // while the passwordless email-code sign-up waits for mail sending.
 // Enabled per build with --dart-define=LEGACY_SIGNUP=true.
 import 'package:flutter/material.dart';
+import 'theme.dart';
 import 'package:flutter/services.dart';
 
-import 'api.dart';
 import 'main.dart';
 
 /// Build-time switch: live ships the old phone+password sign-up until mail works.
@@ -68,7 +68,7 @@ class _LegacyAuthScreenState extends State<LegacyAuthScreen> {
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     final strings = state.strings;
-    final palette = state.palette;
+    final palette = LamTokens.of(context);
 
     return Scaffold(
       body: SafeArea(
@@ -91,7 +91,7 @@ class _LegacyAuthScreenState extends State<LegacyAuthScreen> {
                   Container(
                     width: 88,
                     height: 88,
-                    decoration: BoxDecoration(color: palette.seed, borderRadius: BorderRadius.circular(26)),
+                    decoration: BoxDecoration(color: palette.primary, borderRadius: BorderRadius.circular(26)),
                     child: Center(
                       child: Text(
                         strings('app').characters.first,

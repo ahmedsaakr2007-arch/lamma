@@ -86,6 +86,28 @@ $$;
 -- ---------------------------------------------------------------------------
 -- Start
 
+
+
+create or replace function public.game_eg_bank() returns text[]
+language sql immutable as $$
+  select array['🍎|تفاحة','🚗|عربية','🌙|قمر','🐟|سمكة','☕|قهوة','📱|موبايل','🌞|شمس','🐘|فيل']
+$$;
+
+create or replace function public.game_tq_secrets() returns text[]
+language sql immutable as $$
+  select array['فيل','قمر','عربية','قهوة','كتاب']
+$$;
+
+create or replace function public.wc_norm(p_word text) returns text
+language sql immutable as $$
+  select translate(lower(btrim(coalesce(p_word, ''))), 'أإآؤئءىةًٌٍَُِّْـ', 'اااويايه');
+$$;
+
+create or replace function public.game_wc_seeds() returns text[]
+language sql immutable as $$
+  select array['قمر','وردة','بحر','شمس','كتاب','تفاح','سحاب','نهر']
+$$;
+
 create or replace function public.game_start(
   p_conversation uuid,
   p_kind text,
@@ -106,6 +128,7 @@ declare
   v_word text;
   v_scores jsonb;
   v_cells jsonb;
+  v_int int;
 begin
   if me is null then
     raise exception 'not signed in';
@@ -113,7 +136,7 @@ begin
   if not public.is_member(p_conversation) then
     raise exception 'not a member of this conversation';
   end if;
-  if p_kind not in ('rps','memory','xo','word','wyr','trivia','draw','forbidden') then
+  if p_kind not in ('rps','memory','xo','word','wyr','trivia','draw','forbidden','c4','db','rpsls','hol','wc','sr','eg','tq') then
     raise exception 'unknown game %', p_kind;
   end if;
 
@@ -186,6 +209,53 @@ begin
     v_secret := jsonb_build_object('target', v_target,
       'answer', (select ordinality - 1 from jsonb_array_elements_text(v_options) with ordinality where value = v_target));
 
+  elsif p_kind = 'c4' then
+    select jsonb_agg(''::text order by i) into v_cells from generate_series(0, 41) i;
+    v_state := jsonb_build_object('players', v_pl, 'board', v_cells, 'turn', 0,
+                                  'over', false, 'winner', null, 'line', '[]'::jsonb);
+
+  elsif p_kind = 'db' then
+    select jsonb_agg(false order by i) into v_cells from generate_series(0, 19) i;
+    v_state := jsonb_build_object('players', v_pl, 'h', v_cells, 'v', v_cells,
+                                  'owners', (select jsonb_agg(''::text order by i) from generate_series(0, 15) i),
+                                  'scores', v_scores, 'turn', 0, 'over', false, 'winner', null);
+
+  elsif p_kind = 'rpsls' then
+    v_state := jsonb_build_object('players', v_pl, 'round', 1, 'scores', v_scores,
+                                  'picks', '{}'::jsonb, 'last', null, 'winner', null);
+
+  elsif p_kind = 'hol' then
+    v_int := 1 + floor(random() * 9)::int;
+    v_secret := jsonb_build_object('next', 1 + ((v_int * 7 + 5) % 9));
+    v_state := jsonb_build_object('players', v_pl, 'round', 1, 'scores', v_scores,
+                                  'current', v_int, 'guesses', '{}'::jsonb,
+                                  'last', null, 'winner', null);
+
+  elsif p_kind = 'wc' then
+    select b[1 + floor(random() * array_length(b, 1))::int] into v_word from public.game_wc_seeds() b;
+    v_state := jsonb_build_object('players', v_pl, 'turn', 0,
+                                  'chain', jsonb_build_array(v_word),
+                                  'used', jsonb_build_array(public.wc_norm(v_word)),
+                                  'need', right(public.wc_norm(v_word), 1),
+                                  'last', null, 'loser', null, 'over', false);
+
+  elsif p_kind = 'sr' then
+    v_state := jsonb_build_object('players', v_pl, 'turn', 0, 'lines', '[]'::jsonb, 'over', false);
+
+  elsif p_kind = 'eg' then
+    select b[1 + floor(random() * array_length(b, 1))::int] into v_word from public.game_eg_bank() b;
+    v_secret := jsonb_build_object('answer', split_part(v_word, '|', 2));
+    v_state := jsonb_build_object('players', v_pl, 'round', 1, 'scores', v_scores,
+                                  'clue', split_part(v_word, '|', 1), 'guesses', '{}'::jsonb,
+                                  'last', null, 'winner', null);
+
+  elsif p_kind = 'tq' then
+    select b[1 + floor(random() * array_length(b, 1))::int] into v_word from public.game_tq_secrets() b;
+    v_secret := jsonb_build_object('secret', v_word);
+    v_state := jsonb_build_object('players', v_pl, 'answerer', 0, 'asked', '[]'::jsonb,
+                                  'guesses', '{}'::jsonb, 'turn', 1 % jsonb_array_length(v_pl),
+                                  'reveal', null, 'over', false, 'winner', null);
+
   else -- forbidden
     select s into v_set from (
       select value as s from jsonb_array_elements(public.game_forbidden_sets())
@@ -257,6 +327,17 @@ declare
   v_forbidden text;
   v_answer int;
   v_correct boolean;
+  v_board4 jsonb;
+  v_placed int;
+  v_row int;
+  v_line4 int[];
+  v_h jsonb;
+  v_v jsonb;
+  v_owners jsonb;
+  v_closed int[];
+  v_side text;
+  v_best int;
+  v_tied int;
 begin
   if me is null then
     raise exception 'not signed in';
@@ -517,6 +598,293 @@ begin
       raise exception 'draw takes paint or guess';
     end if;
 
+  -- connect four ----------------------------------------------------------
+  elsif g.kind = 'c4' then
+    if act <> 'drop' then raise exception 'connect four takes a drop'; end if;
+    if players->>(coalesce((st->>'turn')::int, 0) % jsonb_array_length(players)) <> me then
+      raise exception 'not your turn';
+    end if;
+    v_int := coalesce((p_action->>'col')::int, -1);
+    if v_int < 0 or v_int > 6 then raise exception 'bad column'; end if;
+    v_board4 := coalesce(st->'board', '[]'::jsonb);
+    v_placed := -1;
+    for v_row in reverse 5..0 loop
+      if coalesce(v_board4->>(v_row * 7 + v_int), '') = '' then
+        v_placed := v_row * 7 + v_int;
+        exit;
+      end if;
+    end loop;
+    if v_placed < 0 then return st; end if;
+    v_board4 := jsonb_set(v_board4, array[v_placed::text], to_jsonb(me));
+    v_line4 := public.c4_line(v_board4, v_placed);
+    v_over := v_line4 is not null
+              or not exists (select 1 from jsonb_array_elements_text(v_board4) e where e = '');
+    v_winner := case when v_line4 is not null then me else null end;
+    v_state := st || jsonb_build_object(
+      'board', v_board4,
+      'turn', case when v_over then coalesce((st->>'turn')::int, 0)
+                   else (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players) end,
+      'over', v_over, 'winner', v_winner,
+      'line', coalesce(to_jsonb(v_line4), '[]'::jsonb));
+
+  -- dots and boxes ---------------------------------------------------------
+  elsif g.kind = 'db' then
+    if act <> 'claim' then raise exception 'dots and boxes takes a claim'; end if;
+    if players->>(coalesce((st->>'turn')::int, 0) % jsonb_array_length(players)) <> me then
+      raise exception 'not your turn';
+    end if;
+    v_side := coalesce(p_action->>'side', '');
+    v_int := coalesce((p_action->>'index')::int, -1);
+    v_h := coalesce(st->'h', '[]'::jsonb);
+    v_v := coalesce(st->'v', '[]'::jsonb);
+    v_owners := coalesce(st->'owners', '[]'::jsonb);
+    v_scores := coalesce(st->'scores', '{}'::jsonb);
+    if v_side = 'h' then
+      if v_int < 0 or v_int > 19 or coalesce((v_h->>v_int)::boolean, false) then return st; end if;
+      v_h := jsonb_set(v_h, array[v_int::text], 'true'::jsonb);
+      v_row := v_int / 4;
+      v_placed := v_int % 4;
+    elsif v_side = 'v' then
+      if v_int < 0 or v_int > 19 or coalesce((v_v->>v_int)::boolean, false) then return st; end if;
+      v_v := jsonb_set(v_v, array[v_int::text], 'true'::jsonb);
+      v_row := v_int / 5;
+      v_placed := v_int % 5;
+    else
+      raise exception 'side has to be h or v';
+    end if;
+    v_closed := public.db_closed(v_h, v_v, v_row, v_placed);
+    foreach v_int in array v_closed loop
+      if coalesce(v_owners->>v_int, '') = '' then
+        v_owners := jsonb_set(v_owners, array[v_int::text], to_jsonb(me));
+        v_scores := jsonb_set(v_scores, array[me], to_jsonb(coalesce((v_scores->>me)::int, 0) + 1));
+      end if;
+    end loop;
+    v_over := not exists (select 1 from jsonb_array_elements_text(v_owners) o where o = '');
+    v_winner := null;
+    if v_over then
+      v_best := -1;
+      v_tied := 0;
+      for v_mine in select jsonb_object_keys(v_scores) loop
+        if (v_scores->>v_mine)::int > v_best then
+          v_best := (v_scores->>v_mine)::int;
+          v_winner := v_mine;
+          v_tied := 1;
+        elsif (v_scores->>v_mine)::int = v_best then
+          v_tied := v_tied + 1;
+        end if;
+      end loop;
+      if v_tied > 1 then v_winner := null; end if;
+    end if;
+    v_state := st || jsonb_build_object(
+      'h', v_h, 'v', v_v, 'owners', v_owners, 'scores', v_scores,
+      'turn', case when v_over or coalesce(array_length(v_closed, 1), 0) > 0
+                   then coalesce((st->>'turn')::int, 0)
+                   else (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players) end,
+      'over', v_over, 'winner', v_winner);
+
+  -- rps lizard spock ------------------------------------------------------
+  elsif g.kind = 'rpsls' then
+    if act <> 'pick' then raise exception 'rpsls takes a pick'; end if;
+    v_mine := p_action->>'choice';
+    if v_mine not in ('rock','paper','scissors','lizard','spock') then raise exception 'bad pick'; end if;
+    if coalesce(st->'picks', '{}'::jsonb) ? me then
+      return st;
+    end if;
+    v_picks := coalesce(st->'picks', '{}'::jsonb) || jsonb_build_object(me, v_mine);
+    if (select count(*) from jsonb_object_keys(v_picks)) < jsonb_array_length(players) then
+      v_state := jsonb_set(st, '{picks}', v_picks);
+    else
+      v_other := case when players->>0 = me then players->>1 else players->>0 end;
+      v_theirs := v_picks->>v_other;
+      if v_mine = v_theirs then
+        v_result := 'draw';
+      elsif (v_mine = 'rock' and v_theirs in ('scissors','lizard'))
+         or (v_mine = 'paper' and v_theirs in ('rock','spock'))
+         or (v_mine = 'scissors' and v_theirs in ('paper','lizard'))
+         or (v_mine = 'lizard' and v_theirs in ('spock','paper'))
+         or (v_mine = 'spock' and v_theirs in ('scissors','rock')) then
+        v_result := 'win:' || me;
+        v_scores := jsonb_set(v_scores, array[me], to_jsonb(coalesce((v_scores->>me)::int, 0) + 1));
+      else
+        v_result := 'win:' || v_other;
+        v_scores := jsonb_set(v_scores, array[v_other], to_jsonb(coalesce((v_scores->>v_other)::int, 0) + 1));
+      end if;
+      v_winner := null;
+      if coalesce((v_scores->>(players->>0))::int, 0) >= 3 then v_winner := players->>0; end if;
+      if coalesce((v_scores->>(players->>1))::int, 0) >= 3 then v_winner := players->>1; end if;
+      v_state := st || jsonb_build_object(
+        'scores', v_scores, 'picks', '{}'::jsonb,
+        'last', jsonb_build_object('round', st->'round',
+                                   'moves', jsonb_build_object(me, v_mine, v_other, v_theirs),
+                                   'result', v_result),
+        'round', coalesce((st->>'round')::int, 1) + 1,
+        'winner', v_winner,
+        'over', v_winner is not null);
+    end if;
+
+  -- higher or lower -------------------------------------------------------
+  elsif g.kind = 'hol' then
+    if act <> 'guess' then raise exception 'higher or lower takes a guess'; end if;
+    v_mine := p_action->>'choice';
+    if v_mine not in ('higher','lower') then raise exception 'bad guess'; end if;
+    if coalesce(st->'guesses', '{}'::jsonb) ? me then
+      return st;
+    end if;
+    v_picks := coalesce(st->'guesses', '{}'::jsonb) || jsonb_build_object(me, v_mine);
+    if (select count(*) from jsonb_object_keys(v_picks)) < jsonb_array_length(players) then
+      v_state := jsonb_set(st, '{guesses}', v_picks);
+    else
+      v_int := coalesce((st->>'current')::int, 1);
+      v_answer := coalesce((sec->>'next')::int, v_int);
+      if v_answer = v_int then
+        v_result := 'same';
+      elsif v_answer > v_int then
+        v_result := 'higher';
+      else
+        v_result := 'lower';
+      end if;
+      if v_result <> 'same' then
+        if v_picks->>(players->>0) = v_result then
+          v_scores := jsonb_set(v_scores, array[players->>0],
+                                to_jsonb(coalesce((v_scores->>(players->>0))::int, 0) + 1));
+        end if;
+        if v_picks->>(players->>1) = v_result then
+          v_scores := jsonb_set(v_scores, array[players->>1],
+                                to_jsonb(coalesce((v_scores->>(players->>1))::int, 0) + 1));
+        end if;
+      end if;
+      v_winner := null;
+      if coalesce((v_scores->>(players->>0))::int, 0) >= 5 then v_winner := players->>0; end if;
+      if coalesce((v_scores->>(players->>1))::int, 0) >= 5 then v_winner := players->>1; end if;
+      v_int := coalesce((st->>'round')::int, 1) + 1;
+      v_state := st || jsonb_build_object(
+        'scores', v_scores, 'current', v_answer, 'guesses', '{}'::jsonb, 'round', v_int,
+        'last', jsonb_build_object('round', st->'round',
+                                   'cards', jsonb_build_array((st->>'current')::int, v_answer),
+                                   'outcome', v_result,
+                                   'guesses', v_picks),
+        'winner', v_winner,
+        'over', v_winner is not null);
+      update public.game_secrets
+         set payload = jsonb_build_object('next', 1 + ((v_answer * 7 + v_int * 5) % 9))
+       where game_id = p_game;
+    end if;
+
+  -- word chain ------------------------------------------------------------
+  elsif g.kind = 'wc' then
+    if act <> 'word' then raise exception 'word chain takes a word'; end if;
+    if players->>(coalesce((st->>'turn')::int, 0)) <> me then raise exception 'not your turn'; end if;
+    v_word := public.wc_norm(coalesce(p_action->>'choice', ''));
+    if length(v_word) < 2 then raise exception 'that word is too short'; end if;
+    if coalesce(st->'used', '[]'::jsonb) ? v_word or left(v_word, 1) <> coalesce(st->>'need', '') then
+      v_state := st || jsonb_build_object('over', true, 'loser', me,
+        'last', jsonb_build_object('word', p_action->>'choice', 'by', me, 'ok', false));
+    else
+      v_state := st || jsonb_build_object(
+        'chain', coalesce(st->'chain', '[]'::jsonb) || to_jsonb(p_action->>'choice'),
+        'used', coalesce(st->'used', '[]'::jsonb) || to_jsonb(v_word),
+        'need', right(v_word, 1),
+        'turn', (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players),
+        'last', jsonb_build_object('word', p_action->>'choice', 'by', me, 'ok', true));
+    end if;
+
+  -- story relay -----------------------------------------------------------
+  elsif g.kind = 'sr' then
+    if act <> 'line' then raise exception 'story relay takes a line'; end if;
+    if players->>(coalesce((st->>'turn')::int, 0)) <> me then raise exception 'not your turn'; end if;
+    v_word := btrim(coalesce(p_action->>'choice', ''));
+    if length(v_word) = 0 then raise exception 'that line is empty'; end if;
+    v_state := st || jsonb_build_object(
+      'lines', coalesce(st->'lines', '[]'::jsonb) || to_jsonb(v_word),
+      'turn', (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players),
+      'over', jsonb_array_length(coalesce(st->'lines', '[]'::jsonb)) + 1 >= 6);
+
+  -- emoji guess ------------------------------------------------------------
+  elsif g.kind = 'eg' then
+    if act <> 'guess' then raise exception 'emoji guess takes a guess'; end if;
+    v_mine := btrim(coalesce(p_action->>'choice', ''));
+    if length(v_mine) = 0 then raise exception 'empty guess'; end if;
+    if coalesce(st->'guesses', '{}'::jsonb) ? me then return st; end if;
+    v_picks := coalesce(st->'guesses', '{}'::jsonb) || jsonb_build_object(me, v_mine);
+    if (select count(*) from jsonb_object_keys(v_picks)) < jsonb_array_length(players) then
+      v_state := jsonb_set(st, '{guesses}', v_picks);
+    else
+      v_target := public.wc_norm(coalesce(sec->>'answer', ''));
+      if public.wc_norm(v_picks->>(players->>0)) = v_target then
+        v_scores := jsonb_set(v_scores, array[players->>0],
+                              to_jsonb(coalesce((v_scores->>(players->>0))::int, 0) + 1));
+      end if;
+      if public.wc_norm(v_picks->>(players->>1)) = v_target then
+        v_scores := jsonb_set(v_scores, array[players->>1],
+                              to_jsonb(coalesce((v_scores->>(players->>1))::int, 0) + 1));
+      end if;
+      v_winner := null;
+      if coalesce((v_scores->>(players->>0))::int, 0) >= 3 then v_winner := players->>0; end if;
+      if coalesce((v_scores->>(players->>1))::int, 0) >= 3 then v_winner := players->>1; end if;
+      v_int := coalesce((st->>'round')::int, 1) + 1;
+      select b[((v_int * 7 + 3) % array_length(b, 1)) + 1] into v_word from public.game_eg_bank() b;
+      v_state := st || jsonb_build_object(
+        'scores', v_scores, 'clue', split_part(v_word, '|', 1), 'guesses', '{}'::jsonb,
+        'round', v_int,
+        'last', jsonb_build_object('round', st->'round', 'clue', st->'clue',
+                                   'answer', sec->>'answer', 'guesses', v_picks),
+        'winner', v_winner,
+        'over', v_winner is not null);
+      update public.game_secrets
+         set payload = jsonb_build_object('answer', split_part(v_word, '|', 2))
+       where game_id = p_game;
+    end if;
+
+  -- twenty questions ------------------------------------------------------
+  elsif g.kind = 'tq' then
+    v_int := (select (i - 1)::int from jsonb_array_elements_text(players) with ordinality t(p, i) where p = me);
+    if v_int is null then raise exception 'you are not a player in this game'; end if;
+    if act = 'ask' then
+      if v_int = coalesce((st->>'answerer')::int, 0) then raise exception 'the answerer does not ask'; end if;
+      if coalesce((st->>'turn')::int, 1) <> v_int then raise exception 'not your turn to ask'; end if;
+      v_choice := coalesce(st->'asked', '[]'::jsonb);
+      if jsonb_array_length(v_choice) > 0 and (v_choice->-1->>'a') is null then
+        raise exception 'wait for the answer first';
+      end if;
+      v_word := btrim(coalesce(p_action->>'choice', ''));
+      if length(v_word) = 0 then raise exception 'empty question'; end if;
+      v_state := jsonb_set(st, '{asked}',
+        v_choice || jsonb_build_array(jsonb_build_object('by', me, 'q', v_word, 'a', null)));
+    elsif act = 'answer' then
+      if v_int <> coalesce((st->>'answerer')::int, 0) then raise exception 'only the answerer answers'; end if;
+      v_mine := p_action->>'choice';
+      if v_mine not in ('yes', 'no') then raise exception 'answer yes or no'; end if;
+      v_choice := coalesce(st->'asked', '[]'::jsonb);
+      if jsonb_array_length(v_choice) = 0 then raise exception 'nothing to answer'; end if;
+      if (v_choice->-1->>'a') is not null then raise exception 'that question is already answered'; end if;
+      v_choice := jsonb_set(v_choice, array[(jsonb_array_length(v_choice) - 1)::text, 'a'], to_jsonb(v_mine));
+      if jsonb_array_length(v_choice) >= 20 then
+        v_state := st || jsonb_build_object('asked', v_choice, 'over', true,
+                                            'reveal', sec->>'secret', 'winner', null);
+      else
+        v_int := (select (i - 1)::int from jsonb_array_elements_text(players) with ordinality t(p, i)
+                   where p = (v_choice->-1->>'by'));
+        v_int := (v_int + 1) % jsonb_array_length(players);
+        if v_int = coalesce((st->>'answerer')::int, 0) then
+          v_int := (v_int + 1) % jsonb_array_length(players);
+        end if;
+        v_state := st || jsonb_build_object('asked', v_choice, 'turn', v_int);
+      end if;
+    elsif act = 'guess' then
+      if v_int = coalesce((st->>'answerer')::int, 0) then raise exception 'the answerer does not guess'; end if;
+      v_word := btrim(coalesce(p_action->>'choice', ''));
+      if length(v_word) = 0 then raise exception 'empty guess'; end if;
+      if coalesce(st->'guesses', '{}'::jsonb) ? me then return st; end if;
+      if public.wc_norm(v_word) = public.wc_norm(coalesce(sec->>'secret', '')) then
+        v_state := st || jsonb_build_object('over', true, 'winner', me, 'reveal', sec->>'secret');
+      else
+        v_state := jsonb_set(st, '{guesses}',
+          coalesce(st->'guesses', '{}'::jsonb) || jsonb_build_object(me, v_word));
+      end if;
+    else
+      raise exception 'twenty questions takes ask, answer or guess';
+    end if;
+
   -- forbidden -------------------------------------------------------------
   else
     if act = 'clue' then
@@ -591,3 +959,66 @@ grant execute on function public.game_start(uuid, text, uuid[]) to authenticated
 grant execute on function public.game_move(uuid, jsonb) to authenticated;
 revoke all on function public.game_guess(uuid, jsonb) from public, anon;
 grant execute on function public.game_guess(uuid, jsonb) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Board game helpers (batch 1).
+
+create or replace function public.c4_line(p_board jsonb, p_index int)
+returns int[] language plpgsql immutable as $$
+declare
+  m text := coalesce(p_board->>p_index, '');
+  r0 int := p_index / 7;
+  c0 int := p_index % 7;
+  d record;
+  cells int[];
+  sign int;
+  r int;
+  c int;
+begin
+  if m = '' then return null; end if;
+  for d in select * from (values (0,1),(1,0),(1,1),(1,-1)) t(dr,dc) loop
+    cells := array[p_index];
+    foreach sign in array array[1,-1] loop
+      r := r0 + d.dr * sign;
+      c := c0 + d.dc * sign;
+      while r between 0 and 5 and c between 0 and 6 and coalesce(p_board->>(r*7+c), '') = m loop
+        cells := cells || (r*7+c);
+        r := r + d.dr * sign;
+        c := c + d.dc * sign;
+      end loop;
+    end loop;
+    if array_length(cells, 1) >= 4 then
+      return (select array_agg(x order by x) from unnest(cells) x);
+    end if;
+  end loop;
+  return null;
+end $$;
+
+create or replace function public.db_closed(p_h jsonb, p_v jsonb, p_row int, p_col int)
+returns int[] language plpgsql immutable as $$
+declare
+  out int[] := array[]::int[];
+  dr int;
+  dc int;
+  r int;
+  c int;
+begin
+  foreach dr in array array[0,-1] loop
+    foreach dc in array array[0,-1] loop
+      r := p_row + dr;
+      c := p_col + dc;
+      if r between 0 and 3 and c between 0 and 3 then
+        if coalesce((p_h->>(r*4+c))::boolean, false)
+           and coalesce((p_h->>((r+1)*4+c))::boolean, false)
+           and coalesce((p_v->>(r*5+c))::boolean, false)
+           and coalesce((p_v->>(r*5+c+1))::boolean, false) then
+          out := out || (r*4+c);
+        end if;
+      end if;
+    end loop;
+  end loop;
+  return out;
+end $$;
+
+revoke all on function public.c4_line(jsonb, int) from public, anon;
+revoke all on function public.db_closed(jsonb, jsonb, int, int) from public, anon;

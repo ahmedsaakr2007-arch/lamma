@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /$
+Allow: /about.html
+Allow: /privacy.html
+Disallow: /

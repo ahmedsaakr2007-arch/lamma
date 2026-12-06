@@ -192,6 +192,170 @@ Map<String, dynamic> rpsApply(Map<String, dynamic> state, String userId, String 
 }
 
 
+// ---------------------------------------------------------------------------
+// Connect Four. Seven columns, six rows, four in a line wins.
+
+const c4Cols = 7;
+const c4Rows = 6;
+int c4Index(int row, int col) => row * c4Cols + col;
+
+Map<String, dynamic> c4Start(List<String> players) => <String, dynamic>{
+      'players': players,
+      'board': List<String>.filled(c4Cols * c4Rows, ''),
+      'turn': 0,
+      'over': false,
+      'winner': null,
+      'line': <int>[],
+    };
+
+/// The four-or-more cells in a line through [index], or null.
+List<int>? c4LineAt(List<String> board, int index) {
+  if (index < 0 || index >= board.length) return null;
+  final mark = board[index];
+  if (mark.isEmpty) return null;
+  final row = index ~/ c4Cols, col = index % c4Cols;
+  const dirs = <List<int>>[[0, 1], [1, 0], [1, 1], [1, -1]];
+  for (final d in dirs) {
+    final cells = <int>[index];
+    for (final sign in <int>[1, -1]) {
+      var r = row + d[0] * sign, c = col + d[1] * sign;
+      while (r >= 0 && r < c4Rows && c >= 0 && c < c4Cols && board[c4Index(r, c)] == mark) {
+        cells.add(c4Index(r, c));
+        r += d[0] * sign;
+        c += d[1] * sign;
+      }
+    }
+    if (cells.length >= 4) {
+      cells.sort();
+      return cells;
+    }
+  }
+  return null;
+}
+
+Map<String, dynamic> c4Drop(Map<String, dynamic> state, String userId, int col) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  final turn = state['turn'] as int? ?? 0;
+  if (players.isEmpty || players[turn % players.length] != userId) return state;
+  if (col < 0 || col >= c4Cols) return state;
+  final board = List<String>.from((state['board'] as List).cast<String>());
+  var placed = -1;
+  for (var row = c4Rows - 1; row >= 0; row--) {
+    final i = c4Index(row, col);
+    if (board[i].isEmpty) {
+      board[i] = userId;
+      placed = i;
+      break;
+    }
+  }
+  if (placed < 0) return state;
+  final line = c4LineAt(board, placed);
+  final full = board.every((c) => c.isNotEmpty);
+  final done = line != null || full;
+  return <String, dynamic>{
+    ...state,
+    'board': board,
+    'turn': done ? turn : (turn + 1) % players.length,
+    'over': done,
+    'winner': line != null ? userId : null,
+    'line': line ?? <int>[],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Dots and Boxes. Four by four boxes. Claim an edge; closing a box scores it
+// and gives the same player another turn.
+
+const dbBoxRows = 4;
+const dbBoxCols = 4;
+const dbBoxes = dbBoxRows * dbBoxCols;
+const dbHCount = (dbBoxRows + 1) * dbBoxCols;
+const dbVCount = dbBoxRows * (dbBoxCols + 1);
+int dbH(int row, int col) => row * dbBoxCols + col;
+int dbV(int row, int col) => row * (dbBoxCols + 1) + col;
+
+Map<String, dynamic> dbStart(List<String> players) => <String, dynamic>{
+      'players': players,
+      'h': List<bool>.filled(dbHCount, false),
+      'v': List<bool>.filled(dbVCount, false),
+      'owners': List<String>.filled(dbBoxes, ''),
+      'scores': {for (final p in players) p: 0},
+      'turn': 0,
+      'over': false,
+      'winner': null,
+    };
+
+/// Boxes that this edge just closed (0, 1 or 2 of them).
+List<int> dbClosedBy(List<bool> h, List<bool> v, int row, int col) {
+  final out = <int>[];
+  for (final dr in <int>[0, -1]) {
+    for (final dc in <int>[0, -1]) {
+      final r = row + dr, c = col + dc;
+      if (r < 0 || r >= dbBoxRows || c < 0 || c >= dbBoxCols) continue;
+      final b = r * dbBoxCols + c;
+      if (h[dbH(r, c)] && h[dbH(r + 1, c)] && v[dbV(r, c)] && v[dbV(r, c + 1)]) out.add(b);
+    }
+  }
+  return out;
+}
+
+Map<String, dynamic> dbClaim(Map<String, dynamic> state, String userId, String side, int index) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  final turn = state['turn'] as int? ?? 0;
+  if (players.isEmpty || players[turn % players.length] != userId) return state;
+  final h = List<bool>.from((state['h'] as List).cast<bool>());
+  final v = List<bool>.from((state['v'] as List).cast<bool>());
+  final owners = List<String>.from((state['owners'] as List).cast<String>());
+  final scores = Map<String, dynamic>.from(state['scores'] as Map);
+  var row = 0, col = 0;
+  if (side == 'h') {
+    if (index < 0 || index >= dbHCount || h[index]) return state;
+    h[index] = true;
+    row = index ~/ dbBoxCols;
+    col = index % dbBoxCols;
+  } else if (side == 'v') {
+    if (index < 0 || index >= dbVCount || v[index]) return state;
+    v[index] = true;
+    row = index ~/ (dbBoxCols + 1);
+    col = index % (dbBoxCols + 1);
+  } else {
+    return state;
+  }
+  final closed = dbClosedBy(h, v, row, col);
+  for (final b in closed) {
+    if (owners[b].isEmpty) {
+      owners[b] = userId;
+      scores[userId] = (scores[userId] as int) + 1;
+    }
+  }
+  final over = owners.every((o) => o.isNotEmpty);
+  String? winner;
+  if (over) {
+    var best = -1;
+    for (final p in players) {
+      final sc = scores[p] as int;
+      if (sc > best) {
+        best = sc;
+        winner = p;
+      } else if (sc == best) {
+        winner = null;
+      }
+    }
+  }
+  return <String, dynamic>{
+    ...state,
+    'h': h,
+    'v': v,
+    'owners': owners,
+    'scores': scores,
+    'turn': over || closed.isNotEmpty ? turn : (turn + 1) % players.length,
+    'over': over,
+    'winner': winner,
+  };
+}
+
 /// The games the chat can start. One entry per game, in the order the sheet
 /// shows them.
 class GameKind {
@@ -210,6 +374,14 @@ const gameKinds = <GameKind>[
   GameKind('trivia', 'trivia', Icons.quiz_rounded),
   GameKind('draw', 'drawGuess', Icons.brush_rounded),
   GameKind('forbidden', 'forbiddenWord', Icons.block_rounded),
+  GameKind('c4', 'connectFour', Icons.view_column_rounded),
+  GameKind('db', 'dotsBoxes', Icons.grid_4x4_rounded),
+  GameKind('rpsls', 'rpsls', Icons.casino_rounded),
+  GameKind('hol', 'hol', Icons.swap_vert_rounded),
+  GameKind('wc', 'wordChain', Icons.link_rounded),
+  GameKind('eg', 'emojiGuess', Icons.emoji_emotions_outlined),
+  GameKind('sr', 'storyRelay', Icons.menu_book_rounded),
+  GameKind('tq', 'twentyQuestions', Icons.question_mark_rounded),
 ];
 
 
@@ -674,12 +846,410 @@ Map<String, dynamic> forbiddenGuess(Map<String, dynamic> state, String userId, i
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Rock, paper, scissors, lizard, Spock. Five moves, so each one beats two.
+
+const rpslsPicks = <String>['rock', 'paper', 'scissors', 'lizard', 'spock'];
+
+const rpslsWins = <String, List<String>>{
+  'rock': ['scissors', 'lizard'],
+  'paper': ['rock', 'spock'],
+  'scissors': ['paper', 'lizard'],
+  'lizard': ['spock', 'paper'],
+  'spock': ['scissors', 'rock'],
+};
+
+bool rpslsBeats(String a, String b) => (rpslsWins[a] ?? const <String>[]).contains(b);
+
+Map<String, dynamic> rpslsStart(List<String> players) => <String, dynamic>{
+      'players': players,
+      'round': 1,
+      'scores': {for (final p in players) p: 0},
+      'picks': <String, dynamic>{},
+      'last': null,
+      'winner': null,
+    };
+
+/// Applies one pick. First to three rounds wins.
+Map<String, dynamic> rpslsApply(Map<String, dynamic> state, String userId, String pick) {
+  if (state['winner'] != null) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (!players.contains(userId) || !rpslsPicks.contains(pick)) return state;
+  final picks = Map<String, dynamic>.from((state['picks'] as Map?) ?? const {});
+  picks[userId] = pick;
+  if (picks.length < players.length) {
+    return Map<String, dynamic>.from(state)..['picks'] = picks;
+  }
+  final other = players.firstWhere((p) => p != userId);
+  final mine = picks[userId] as String;
+  final theirs = picks[other] as String;
+  final scores = Map<String, dynamic>.from(state['scores'] as Map);
+  String result;
+  if (mine == theirs) {
+    result = 'draw';
+  } else if (rpslsBeats(mine, theirs)) {
+    result = 'win:$userId';
+    scores[userId] = (scores[userId] as int) + 1;
+  } else {
+    result = 'win:$other';
+    scores[other] = (scores[other] as int) + 1;
+  }
+  String? winner;
+  for (final p in players) {
+    if ((scores[p] as int) >= 3) winner = p;
+  }
+  return <String, dynamic>{
+    ...state,
+    'scores': scores,
+    'picks': <String, dynamic>{},
+    'last': <String, dynamic>{
+      'round': state['round'],
+      'moves': {userId: mine, other: theirs},
+      'result': result,
+    },
+    'round': (state['round'] as int) + 1,
+    'winner': winner,
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// Higher or lower. Both players guess about the next card at the same time.
+// The next card is a secret until both guesses are in.
+
+const holTarget = 5;
+
+/// Deterministic next card, 1 to 9, so a game can be replayed from its seed.
+int holNextCard(int current, int round) => 1 + ((current * 7 + round * 5) % 9);
+
+Map<String, dynamic> holStart(List<String> players, int seed) {
+  final current = 1 + (seed.abs() % 9);
+  return <String, dynamic>{
+    'players': players,
+    'round': 1,
+    'scores': {for (final p in players) p: 0},
+    'current': current,
+    'next': holNextCard(current, 1),
+    'guesses': <String, dynamic>{},
+    'last': null,
+    'winner': null,
+  };
+}
+
+Map<String, dynamic> holGuess(Map<String, dynamic> state, String userId, String guess) {
+  if (state['winner'] != null) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (!players.contains(userId)) return state;
+  if (guess != 'higher' && guess != 'lower') return state;
+  final guesses = Map<String, dynamic>.from((state['guesses'] as Map?) ?? const {});
+  if (guesses.containsKey(userId)) return state;
+  guesses[userId] = guess;
+  if (guesses.length < players.length) {
+    return Map<String, dynamic>.from(state)..['guesses'] = guesses;
+  }
+  final current = state['current'] as int;
+  final next = state['next'] as int;
+  final outcome = next == current ? 'same' : (next > current ? 'higher' : 'lower');
+  final scores = Map<String, dynamic>.from(state['scores'] as Map);
+  if (outcome != 'same') {
+    for (final p in players) {
+      if (guesses[p] == outcome) scores[p] = (scores[p] as int) + 1;
+    }
+  }
+  String? winner;
+  for (final p in players) {
+    if ((scores[p] as int) >= holTarget) winner = p;
+  }
+  final round = (state['round'] as int) + 1;
+  return <String, dynamic>{
+    ...state,
+    'scores': scores,
+    'current': next,
+    'next': holNextCard(next, round),
+    'guesses': <String, dynamic>{},
+    'round': round,
+    'last': <String, dynamic>{
+      'round': state['round'],
+      'cards': <int>[current, next],
+      'outcome': outcome,
+      'guesses': guesses,
+    },
+    'winner': winner,
+  };
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Word chain. Each player types a word that starts with the last letter of the
+// word before it, and no word may be used twice. A wrong word ends the game.
+
+const wcMarks = <String>['\u064B', '\u064C', '\u064D', '\u064E', '\u064F', '\u0650', '\u0651', '\u0652', '\u0640'];
+
+/// Lower-cases and folds Arabic variants so a chain does not break on spelling.
+String wcNormalize(String word) {
+  var s = word.trim();
+  for (final m in wcMarks) {
+    s = s.replaceAll(m, '');
+  }
+  return s
+      .replaceAll('أ', 'ا')
+      .replaceAll('إ', 'ا')
+      .replaceAll('آ', 'ا')
+      .replaceAll('ؤ', 'و')
+      .replaceAll('ئ', 'ي')
+      .replaceAll('ء', 'ا')
+      .replaceAll('ى', 'ي')
+      .replaceAll('ة', 'ه');
+}
+
+/// Letters an Arabic word can begin with. A bare hamza never starts a word, and
+/// the folding above turns it into alef, so a chain can always continue.
+const wcStartLetters = 'ابتثجحخدذرزسشصضطظعغفقكلمنهوي';
+
+bool wcCanContinue(String need) => need.isNotEmpty && wcStartLetters.contains(need);
+
+String wcFirst(String word) => wcNormalize(word).isEmpty ? '' : wcNormalize(word)[0];
+String wcLast(String word) => wcNormalize(word).isEmpty ? '' : wcNormalize(word)[wcNormalize(word).length - 1];
+
+Map<String, dynamic> wcStart(List<String> players, String seedWord) => <String, dynamic>{
+      'players': players,
+      'turn': 0,
+      'chain': <String>[seedWord],
+      'used': <String>[wcNormalize(seedWord)],
+      'need': wcLast(seedWord),
+      'last': null,
+      'loser': null,
+      'over': !wcCanContinue(wcLast(seedWord)),
+      'reason': wcCanContinue(wcLast(seedWord)) ? null : 'stuck',
+    };
+
+Map<String, dynamic> wcPlay(Map<String, dynamic> state, String userId, String word) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (state['turn'] != players.indexOf(userId)) return state;
+  final w = wcNormalize(word);
+  if (w.length < 2) return state;
+  final used = List<String>.from(state['used'] as List);
+  final chain = List<String>.from(state['chain'] as List);
+  final need = state['need'] as String;
+  if (used.contains(w) || wcFirst(w) != need) {
+    return <String, dynamic>{
+      ...state,
+      'over': true,
+      'loser': userId,
+      'last': <String, dynamic>{'word': word.trim(), 'by': userId, 'ok': false},
+    };
+  }
+  used.add(w);
+  chain.add(word.trim());
+  final next = wcLast(w);
+  final stuck = !wcCanContinue(next);
+  return <String, dynamic>{
+    ...state,
+    'chain': chain,
+    'used': used,
+    'need': next,
+    'turn': stuck ? (state['turn'] as int) : ((state['turn'] as int) + 1) % players.length,
+    'last': <String, dynamic>{'word': word.trim(), 'by': userId, 'ok': true},
+    'over': stuck,
+    if (stuck) 'reason': 'stuck',
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// Emoji guess. One card of emoji is on screen; everyone types the word it
+// stands for. The answer never leaves the private half of the state.
+
+const egBank = <List<String>>[
+  <String>['🍎', 'تفاحة'],
+  <String>['🚗', 'عربية'],
+  <String>['🌙', 'قمر'],
+  <String>['🐟', 'سمكة'],
+  <String>['☕', 'قهوة'],
+  <String>['📱', 'موبايل'],
+  <String>['🌞', 'شمس'],
+  <String>['🐘', 'فيل'],
+];
+
+const egTarget = 3;
+
+Map<String, dynamic> egStart(List<String> players, int seed) {
+  final card = egBank[seed.abs() % egBank.length];
+  return <String, dynamic>{
+    'players': players,
+    'round': 1,
+    'scores': {for (final p in players) p: 0},
+    'clue': card[0],
+    'answer': card[1],
+    'guesses': <String, dynamic>{},
+    'last': null,
+    'winner': null,
+  };
+}
+
+Map<String, dynamic> egGuess(Map<String, dynamic> state, String userId, String guess) {
+  if (state['winner'] != null) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (!players.contains(userId)) return state;
+  final guesses = Map<String, dynamic>.from((state['guesses'] as Map?) ?? const {});
+  if (guesses.containsKey(userId)) return state;
+  if (guess.trim().isEmpty) return state;
+  guesses[userId] = guess.trim();
+  if (guesses.length < players.length) {
+    return Map<String, dynamic>.from(state)..['guesses'] = guesses;
+  }
+  final answer = wcNormalize(state['answer'] as String);
+  final scores = Map<String, dynamic>.from(state['scores'] as Map);
+  for (final p in players) {
+    if (wcNormalize(guesses[p] as String) == answer) {
+      scores[p] = (scores[p] as int) + 1;
+    }
+  }
+  String? winner;
+  for (final p in players) {
+    if ((scores[p] as int) >= egTarget) winner = p;
+  }
+  final round = (state['round'] as int) + 1;
+  final card = egBank[(round * 7 + 3) % egBank.length];
+  return <String, dynamic>{
+    ...state,
+    'scores': scores,
+    'clue': card[0],
+    'answer': card[1],
+    'guesses': <String, dynamic>{},
+    'round': round,
+    'last': <String, dynamic>{
+      'round': state['round'],
+      'clue': state['clue'],
+      'answer': state['answer'],
+      'guesses': guesses,
+    },
+    'winner': winner,
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// Story relay. Players take turns adding one sentence until the story is long
+// enough. There is no loser; the group builds it together.
+
+const srLines = 6;
+
+Map<String, dynamic> srStart(List<String> players) => <String, dynamic>{
+      'players': players,
+      'turn': 0,
+      'lines': <String>[],
+      'over': false,
+    };
+
+Map<String, dynamic> srAdd(Map<String, dynamic> state, String userId, String line) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (state['turn'] != players.indexOf(userId)) return state;
+  final text = line.trim();
+  if (text.isEmpty) return state;
+  final lines = List<String>.from(state['lines'] as List)..add(text);
+  return <String, dynamic>{
+    ...state,
+    'lines': lines,
+    'turn': ((state['turn'] as int) + 1) % players.length,
+    'over': lines.length >= srLines,
+  };
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Twenty questions. One player holds a secret and answers yes or no; the rest
+// ask, one at a time, and may guess at any point. Twenty questions then reveal.
+
+const tqLimit = 20;
+
+Map<String, dynamic> tqStart(List<String> players, String secret) => <String, dynamic>{
+      'players': players,
+      'answerer': 0,
+      'secret': secret,
+      'asked': <Map<String, dynamic>>[],
+      'guesses': <String, dynamic>{},
+      'turn': 1 % players.length,
+      'reveal': null,
+      'over': false,
+      'winner': null,
+    };
+
+Map<String, dynamic> tqAsk(Map<String, dynamic> state, String userId, String question) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (players.indexOf(userId) == (state['answerer'] as int)) return state;
+  if (state['turn'] != players.indexOf(userId)) return state;
+  final text = question.trim();
+  if (text.isEmpty) return state;
+  final asked = List<Map<String, dynamic>>.from(
+      (state['asked'] as List).map((e) => Map<String, dynamic>.from(e as Map)));
+  if (asked.isNotEmpty && asked.last['a'] == null) return state;
+  asked.add(<String, dynamic>{'by': userId, 'q': text, 'a': null});
+  return Map<String, dynamic>.from(state)..['asked'] = asked;
+}
+
+Map<String, dynamic> tqAnswer(Map<String, dynamic> state, String userId, String verdict) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  if (players.indexOf(userId) != (state['answerer'] as int)) return state;
+  if (verdict != 'yes' && verdict != 'no') return state;
+  final asked = List<Map<String, dynamic>>.from(
+      (state['asked'] as List).map((e) => Map<String, dynamic>.from(e as Map)));
+  if (asked.isEmpty || asked.last['a'] != null) return state;
+  asked.last['a'] = verdict;
+  final out = Map<String, dynamic>.from(state)..['asked'] = asked;
+  if (asked.length >= tqLimit) {
+    return <String, dynamic>{
+      ...out,
+      'over': true,
+      'reveal': state['secret'],
+      'winner': null,
+    };
+  }
+  var nextTurn = (players.indexOf(asked.last['by'] as String) + 1) % players.length;
+  if (nextTurn == (state['answerer'] as int)) {
+    nextTurn = (nextTurn + 1) % players.length;
+  }
+  return <String, dynamic>{
+    ...out,
+    'turn': nextTurn,
+  };
+}
+
+Map<String, dynamic> tqGuess(Map<String, dynamic> state, String userId, String guess) {
+  if (state['over'] == true) return state;
+  final players = List<String>.from(state['players'] as List);
+  final idx = players.indexOf(userId);
+  if (idx < 0 || idx == (state['answerer'] as int)) return state;
+  final text = guess.trim();
+  if (text.isEmpty) return state;
+  final guesses = Map<String, dynamic>.from((state['guesses'] as Map?) ?? const {});
+  if (guesses.containsKey(userId)) return state;
+  if (wcNormalize(text) == wcNormalize(state['secret'] as String)) {
+    return <String, dynamic>{
+      ...state,
+      'over': true,
+      'winner': userId,
+      'reveal': state['secret'],
+    };
+  }
+  guesses[userId] = text;
+  return Map<String, dynamic>.from(state)..['guesses'] = guesses;
+}
+
+
 // ---------------------------------------------------------------------------
 // Answers stay private. The row both players stream never carries the answer
 // to a guessing game; it lives in its own table that only the player who set
 // it can read, and the server checks the guess.
 
-const gameSecretKeys = <String>['word', 'target', 'forbidden', 'answer'];
+const gameSecretKeys = <String>['word', 'target', 'forbidden', 'answer', 'next', 'secret'];
 
 /// The part of a freshly built game state that both players may see.
 Map<String, dynamic> publicGameState(Map<String, dynamic> full) =>

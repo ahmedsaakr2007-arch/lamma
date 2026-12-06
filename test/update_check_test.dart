@@ -28,7 +28,9 @@ void main() {
     expect(await checkForUpdate(client: answer(200, '{"build_number":"abc"}'), web: false), isNull);
     expect(await checkForUpdate(client: MockClient((_) async => throw Exception('offline')), web: false), isNull);
   });
-  test('browser never asks', () async {
-    expect(await checkForUpdate(client: answer(200, '{"build_number":"99"}'), web: true), isNull);
+  test('a browser asks its own site and gets no APK link', () async {
+    final r = await checkForUpdate(client: answer(200, '{"build_number":"${buildNumber + 1}"}'), web: true, site: 'https://x.test');
+    expect(r?.build, buildNumber + 1);
+    expect(r?.url, 'https://x.test');
   });
 }

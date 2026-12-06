@@ -32,4 +32,34 @@
 <p>Flutter (ويب وأندرويد)، وSupabase (قاعدة بيانات وتسجيل دخول بصلاحيات على مستوى الصف ولحظي وتخزين ملفات)، وCloudflare Pages للاستضافة. الرسائل مشفّرة أثناء النقل، والحساب لازم إيميل متأكَّد بكود، وقاعدة البيانات ليها نسخ احتياطية مشفّرة.</p>
 <p><a class="btn" href="/">افتح لمّة</a> &nbsp; <a href="/privacy.html">سياسة الخصوصية</a></p>
 </section>
+
+<script>
+(function(){
+  var q = new URLSearchParams(location.search).get('lang');
+  var lang = (q === 'ar' || q === 'en') ? q : null;
+  if (!lang) {
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (/lang/i.test(k)) {
+          var v = (localStorage.getItem(k) || '').toLowerCase();
+          if (v.indexOf('ar') >= 0) { lang = 'ar'; break; }
+          if (v.indexOf('en') >= 0) { lang = 'en'; break; }
+        }
+      }
+    } catch (e) {}
+  }
+  if (!lang) lang = (navigator.language || 'en').toLowerCase().indexOf('ar') === 0 ? 'ar' : 'en';
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  var secs = document.querySelectorAll('section[lang]');
+  for (var j = 0; j < secs.length; j++) {
+    secs[j].style.display = (secs[j].getAttribute('lang') === lang) ? '' : 'none';
+  }
+  var t = document.querySelector('title');
+  if (t) t.textContent = lang === 'ar' ? 'عن لمّة' : 'About Lamma';
+  var links = document.querySelectorAll('a[href^="/privacy.html"]');
+  for (var m = 0; m < links.length; m++) links[m].href = '/privacy.html?lang=' + lang;
+})();
+</script>
 </body></html>

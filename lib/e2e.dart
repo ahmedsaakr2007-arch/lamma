@@ -145,6 +145,35 @@ Future<Identity> unwrapIdentity(Map<String, dynamic> wrapped, String passphrase)
   return Identity(Uint8List.fromList(priv), pub);
 }
 
+/// The recovery code: a second, independent wrapping of the same identity key,
+/// made under a code the device generates and shows once. 128 bits from the OS
+/// RNG, written in Crockford base32 without the letters that read as digits,
+/// grouped in fours so a person can copy it off a screen.
+///
+/// The KDF is deliberately slower than the passphrase's: a code is short enough
+/// that guessing it has to be made expensive.
+const recoveryIterations = 620000;
+
+const _codeAlphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+String generateRecoveryCode() {
+  final bytes = randomBytes(26);
+  final buf = StringBuffer();
+  for (var i = 0; i < 26; i++) {
+    if (i > 0 && i % 4 == 0) buf.write('-');
+    buf.write(_codeAlphabet[bytes[i] % 32]);
+  }
+  return buf.toString();
+}
+
+/// What the KDF sees: upper case, no separators, and the letters that get
+/// misread mapped onto the digits they look like, so a code typed back with a
+/// stray space or a lower-case i still opens.
+String normalizeRecoveryCode(String raw) {
+  final up = raw.toUpperCase().replaceAll(RegExp(r'[^0-9A-Z]'), '');
+  return up.replaceAll('I', '1').replaceAll('L', '1').replaceAll('O', '0');
+}
+
 /// Short code two people can read to each other to check they hold the same
 /// public keys (protects against the server swapping a key).
 Future<String> safetyCode(String publicA, String publicB) async {

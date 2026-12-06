@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert' show utf8;
 import 'dart:io' show Directory;
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
@@ -15,23 +16,110 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthState, AuthChangeEvent, AuthException;
 
 import 'api.dart';
+import 'diagnostics.dart';
+import 'local_copy.dart';
 import 'legacy_auth.dart';
+import 'ios_info.dart' if (dart.library.html) 'ios_info_web.dart';
+import 'e2e.dart' show passphraseOk;
+import 'secure_screen.dart';
 import 'e2e_ui.dart';
+import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationError;
 import 'game.dart';
 import 'i18n.dart';
+import 'group_ui.dart';
+import 'numerals.dart';
 import 'theme.dart';
 import 'update_check.dart';
+import 'update_bar.dart';
+import 'reload_stub.dart' if (dart.library.html) 'reload_web.dart';
 import 'account_flow.dart';
+
+/// Mouse drags should scroll lists too, not only touch: on the web build a
+/// person with a mouse otherwise cannot scroll a long list.
+class _ScrollBehavior extends MaterialScrollBehavior {
+  const _ScrollBehavior();
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.stylus,
+        PointerDeviceKind.trackpad,
+      };
+}
 
 /// Lamma: a phone-first chat with games inside the conversation.
 /// Stage 1: accounts by phone number, direct chats and groups, sending and
 /// receiving through the server, read receipts, typing, last seen, search,
 /// archive, pin and mute.
 
+/// Loaded from assets/theme/lamma-theme-tokens.json before the first frame, so
+/// the app never paints in the wrong theme and then swaps.
+late final ThemeTokens lamTokens;
+
+/// The theme choice survives restarts; dark is what a fresh install gets.
+const _themeKey = 'lamma_theme';
+
+/// Test-only: builds with --dart-define=TEXT_SCALE=2.0 render at that scale so
+/// the maximum system text size can be checked. 1.0 in every normal build.
+const int _debugTextScalePct = int.fromEnvironment('TEXT_SCALE_PCT', defaultValue: 100);
+final double _debugTextScale = _debugTextScalePct / 100.0;
+bool _startDark = true;
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Local only: the last failures stay on this device until the person copies
+  // them out from settings. Nothing here sends anything anywhere.
+  await LamLog.instance.load();
+  LamLog.install();
   await initServer();
-  runApp(const LammaApp());
+  try {
+    lamTokens = await ThemeTokens.load();
+  } catch (e) {
+    // No silent fallback: a missing or broken token file shows the reason.
+    runApp(ThemeFailureApp(message: '$e'));
+    return;
+  }
+  try {
+    final saved = await SecureKeyStore().read(_themeKey);
+    if (saved != null) _startDark = saved != 'light';
+  } catch (e, st) {
+    LamLog.instance.record('ui', e, st);
+    _startDark = true;
+  }
+  runZonedGuarded(
+    () => runApp(const LammaApp()),
+    (error, stack) => LamLog.instance.record('zone', error, stack),
+  );
+}
+
+/// Shown only when the theme token file cannot be read or parsed.
+class ThemeFailureApp extends StatelessWidget {
+  const ThemeFailureApp({super.key, required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Theme could not load', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 12),
+                Text(message),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class AppState extends ChangeNotifier {
@@ -39,12 +127,14 @@ class AppState extends ChangeNotifier {
 
   final LammaApi api;
   bool arabic = true;
-  ThemeMode themeMode = ThemeMode.system;
-  String paletteId = 'b'; // locked: berry and apricot
+  /// Dark is the default; the person can switch to light in settings and the
+  /// choice is remembered.
+  bool dark = _startDark;
   Profile? me;
   bool ready = false;
+  /// True after a password-reset code signed the person in: the next screen asks for a new password.
+  bool mustSetPassword = false;
 
-  Palette get palette => paletteById(paletteId);
   Strings get strings => Strings(arabic);
 
   Future<void> boot() async {
@@ -53,15 +143,22 @@ class AppState extends ChangeNotifier {
         me = await api.myProfile();
         if (me != null) await api.touchLastSeen();
       }
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       me = null;
     }
     ready = true;
     notifyListeners();
   }
 
+  void passwordSet() {
+    mustSetPassword = false;
+    notifyListeners();
+  }
+
   void signedOut() {
     me = null;
+    mustSetPassword = false;
     notifyListeners();
   }
 
@@ -75,19 +172,17 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setThemeMode(ThemeMode mode) {
-    themeMode = mode;
+  void setDarkTheme(bool value) {
+    dark = value;
     notifyListeners();
-  }
-
-  void setPalette(String id) {
-    paletteId = id;
-    notifyListeners();
+    // Fire and forget: the in-memory choice already applied.
+    SecureKeyStore().write(_themeKey, value ? 'dark' : 'light').catchError((_) {});
   }
 
   Future<void> signOut() async {
     await api.signOut();
     me = null;
+    mustSetPassword = false;
     notifyListeners();
   }
 }
@@ -108,10 +203,21 @@ class LammaApp extends StatefulWidget {
 class _LammaAppState extends State<LammaApp> {
   late final AppState state = AppState(LammaApi(sb));
 
+  /// Set when the site says this build is older than it accepts. The gate sits
+  /// in front of everything, login and passphrase included: a build that is too
+  /// old to send encrypted messages must not reach a screen where it can send
+  /// anything, and it must be testable without an account.
+  UpdateInfo? _gate;
+
   @override
   void initState() {
     super.initState();
     state.boot();
+    checkForUpdate().then((info) {
+      if (!mounted) return;
+      final min = info?.minBuild;
+      if (min != null && buildNumber < min) setState(() => _gate = info);
+    });
 
 
     sb.auth.onAuthStateChange.listen((AuthState change) {
@@ -133,6 +239,7 @@ class _LammaAppState extends State<LammaApp> {
           final strings = state.strings;
           return MaterialApp(
             title: strings('app'),
+            scrollBehavior: const _ScrollBehavior(),
             debugShowCheckedModeBanner: false,
             locale: Locale(strings.locale),
             supportedLocales: const [Locale('ar'), Locale('en')],
@@ -141,20 +248,42 @@ class _LammaAppState extends State<LammaApp> {
               GlobalWidgetsLocalizations.delegate,
               GlobalCupertinoLocalizations.delegate,
             ],
-            theme: buildTheme(state.palette, Brightness.light),
-            darkTheme: buildTheme(state.palette, Brightness.dark),
-            themeMode: state.themeMode,
+            theme: buildTheme(lamTokens.light),
+            darkTheme: buildTheme(lamTokens.dark),
+            themeMode: state.dark ? ThemeMode.dark : ThemeMode.light,
             builder: (context, child) => StringsScope(
               strings: strings,
-              child: Align(
+              child: MediaQuery(
+                data: _debugTextScale == 1.0
+                    ? MediaQuery.of(context)
+                    : MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(_debugTextScale)),
+                child: Align(
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 720),
                   child: child ?? const SizedBox.shrink(),
                 ),
+                ),
               ),
             ),
-            home: !state.ready
+            home: _gate != null
+                ? UpdateBlocked(
+                    title: strings('updateBlockTitle'),
+                    // A browser cannot install an APK. There the way out is a
+                    // reload, so both the words and the action follow the
+                    // platform: same screen, different way out.
+                    body: kIsWeb ? strings('updateBlockBodyWeb') : strings('updateBlockBody'),
+                    action: kIsWeb ? strings('updateBlockReload') : strings('updateBlockDo'),
+                    icon: kIsWeb ? Icons.refresh : Icons.system_update,
+                    onTap: () {
+                      if (kIsWeb) {
+                        hardReload();
+                      } else {
+                        launchUrl(Uri.parse(_gate!.url), mode: LaunchMode.externalApplication);
+                      }
+                    },
+                  )
+                : !state.ready
                 ? const Scaffold(body: Center(child: CircularProgressIndicator()))
                 : state.me == null
                     ? (legacySignup ? const LegacyAuthScreen() : const AuthScreen())
@@ -184,43 +313,126 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _codeSent = false;
   bool _signUp = false;
   bool _old = false;
+  bool _forgot = false;
   bool _busy = false;
-  String? _error;
-  String? _notice;
+  ErrMsg? _error;
+  String? _noticeEmail;
+  int _resendIn = 0;
+  Timer? _resendTimer;
+
+  @override
+  void dispose() {
+    _resendTimer?.cancel();
+    _email.dispose();
+    _name.dispose();
+    _password.dispose();
+    _phone.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  /// The server takes one code per email per minute, so the button counts down.
+  void _startResendCountdown() {
+    _resendTimer?.cancel();
+    _resendIn = 60;
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      setState(() {
+        _resendIn = _resendIn > 0 ? _resendIn - 1 : 0;
+        if (_resendIn == 0) t.cancel();
+      });
+    });
+  }
+
+  Widget _resendRow(Strings strings) => Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: TextButton.icon(
+          onPressed: (_busy || _resendIn > 0) ? null : _resend,
+          icon: const Icon(Icons.refresh, size: 18),
+          label: Text(_resendIn > 0 ? strings.resendInText(_resendIn) : strings('resend')),
+        ),
+      );
+
+  Future<void> _resend() async {
+    final state = AppScope.of(context);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (_forgot) {
+        await state.api.sendConfirmCode(_email.text);
+      } else {
+        await state.api.sendSignupCode(email: _email.text, phone: _phone.text);
+      }
+      if (!mounted) return;
+      setState(() {
+        _noticeEmail = _email.text.trim();
+        _startResendCountdown();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final code = e is AuthException ? (e.code ?? '') : '';
+      setState(() => _error = ErrMsg(code == 'email_address_invalid' ? 'badEmail' : 'tryLater'));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _submit() async {
     final state = AppScope.of(context);
-    final strings = state.strings;
     if (_old ? _email.text.trim().length < 6 : (!_email.text.contains('@') || _email.text.trim().length < 5)) {
-      setState(() => _error = strings('badEmail'));
+      setState(() => _error = ErrMsg('badEmail'));
       return;
     }
     if (_signUp && !_codeSent && _phone.text.replaceAll(RegExp(r'[^0-9]'), '').length < 8) {
-      setState(() => _error = strings('badPhone'));
+      setState(() => _error = ErrMsg('badPhone'));
       return;
     }
     if (_signUp && _codeSent && _code.text.trim().length < 6) {
-      setState(() => _error = strings('badCode'));
+      setState(() => _error = ErrMsg('badCode'));
       return;
     }
-    if (!_signUp && _password.text.isEmpty) {
-      setState(() => _error = strings('wrongCredentials'));
+    if (_forgot && _codeSent && _code.text.trim().length < 6) {
+      setState(() => _error = ErrMsg('badCode'));
+      return;
+    }
+    if (!_signUp && !_forgot && _password.text.isEmpty) {
+      setState(() => _error = ErrMsg('wrongCredentials'));
       return;
     }
     setState(() {
       _busy = true;
       _error = null;
-      _notice = null;
+      _noticeEmail = null;
     });
     try {
-      if (_signUp) {
+      if (_forgot) {
+        if (!_codeSent) {
+          await state.api.sendConfirmCode(_email.text);
+          if (mounted) {
+            setState(() {
+              _codeSent = true;
+              _noticeEmail = _email.text.trim();
+              _startResendCountdown();
+            });
+          }
+          return;
+        }
+        await state.api.verifyEmailCode(_email.text, _code.text);
+        state.mustSetPassword = true;
+      } else if (_signUp) {
         if (!_codeSent) {
           // page 1: a code goes to the email; a wrong address receives nothing
           await state.api.sendSignupCode(email: _email.text, phone: _phone.text);
           if (mounted) {
             setState(() {
               _codeSent = true;
-              _notice = strings('codeSent', {'email': _email.text.trim()});
+              _noticeEmail = _email.text.trim();
+              _startResendCountdown();
             });
           }
           return;
@@ -247,8 +459,18 @@ class _AuthScreenState extends State<AuthScreen> {
       _phone.clear();
       _code.clear();
       _codeSent = false;
+      _forgot = false;
     } catch (e) {
+      // The sentence a person sees hides the server's answer; the log keeps it.
+      LamLog.instance.record('auth', e);
       final code = e is AuthException ? (e.code ?? '') : '';
+      // A failure that is not the server judging the credentials must not be
+      // dressed up as one: "wrong email or password" is an accusation, and a
+      // network or form problem is not the person's mistake.
+      if (code.isEmpty && !_signUp && !_forgot) {
+        setState(() => _error = ErrMsg('tryLater'));
+        return;
+      }
       final key = switch (code) {
         'user_already_exists' || 'email_exists' => 'emailTaken',
         'weak_password' => 'shortPassword',
@@ -256,9 +478,29 @@ class _AuthScreenState extends State<AuthScreen> {
         'over_email_send_rate_limit' || 'over_request_rate_limit' || 'over_sms_send_rate_limit' => 'tryLater',
         'email_address_invalid' || 'validation_failed' => 'badEmail',
         'otp_expired' => 'codeExpired',
-        _ => _signUp ? (_codeSent ? 'badCode' : 'tryLater') : 'wrongCredentials',
+        'code_locked' => 'codeLocked',
+        'bad_code' => 'badCode',
+        'send_failed' => 'tryLater',
+        // Signups closed on the project (422 signup_disabled). Its own line:
+        // "wrong email or password" would accuse someone of a mistake they did
+        // not make, and "try later" hides that the door is shut on purpose.
+        'signup_disabled' => 'signupClosed',
+        _ => _signUp ? (_codeSent ? 'badCode' : 'tryLater') : (_forgot ? 'badCode' : 'wrongCredentials'),
       };
-      setState(() => _error = strings(key));
+      if (key == 'codeLocked' || key == 'codeExpired') {
+        // the code is dead: back to the first step so a new one can be requested
+        _codeSent = false;
+        _code.clear();
+        setState(() => _error = ErrMsg(key));
+        return;
+      }
+      // The server is the only judge of wrong tries: it kills the code at 5 and
+      // tells us how many are left, so show that count instead of a local timer.
+      if (e is BadCodeException && key == 'badCode') {
+        setState(() => _error = ErrMsg('badCodeLeft', n: e.left));
+        return;
+      }
+      setState(() => _error = ErrMsg(key));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -268,7 +510,7 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     final strings = state.strings;
-    final palette = state.palette;
+    final palette = LamTokens.of(context);
 
     return Scaffold(
       body: SafeArea(
@@ -289,25 +531,32 @@ class _AuthScreenState extends State<AuthScreen> {
                     ),
                   ),
                   Container(
-                    width: 88,
-                    height: 88,
-                    decoration: BoxDecoration(color: palette.seed, borderRadius: BorderRadius.circular(26)),
-                    child: Center(
-                      child: Text(
-                        strings('app').characters.first,
-                        style: const TextStyle(color: Colors.white, fontSize: 44, fontWeight: FontWeight.w800),
-                      ),
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 26),
+                    decoration: BoxDecoration(color: palette.avatarSurface, borderRadius: BorderRadius.circular(28)),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(color: palette.primary, borderRadius: BorderRadius.circular(10)),
+                            ),
+                            const SizedBox(width: 10),
+                            Text(strings('app'), style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800, color: palette.text)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(strings('tagline'), textAlign: TextAlign.center, style: TextStyle(color: palette.text.withValues(alpha: 0.78))),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 18),
-                  Text(strings('app'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 6),
-                  Text(strings('tagline'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodyMedium),
                   const SizedBox(height: 26),
                   TextField(
                     key: ValueKey(_old ? 'login-phone' : 'login-email'),
                     controller: _email,
-                    enabled: !(_signUp && _codeSent),
+                    enabled: !((_signUp || _forgot) && _codeSent),
                     keyboardType: _old ? TextInputType.phone : TextInputType.emailAddress,
                     autocorrect: false,
                     textInputAction: TextInputAction.next,
@@ -339,6 +588,25 @@ class _AuthScreenState extends State<AuthScreen> {
                         onSubmitted: (_) => _submit(),
                         decoration: InputDecoration(labelText: strings('codeLabel')),
                       ),
+                      const SizedBox(height: 6),
+                      Text(strings('spamHint'), style: Theme.of(context).textTheme.bodySmall),
+                      _resendRow(strings),
+                    ],
+                  ] else if (_forgot) ...[
+                    if (_codeSent) ...[
+                      TextField(
+                        key: const ValueKey('forgot-code'),
+                        controller: _code,
+                        autofocus: true,
+                        keyboardType: TextInputType.number,
+                        textDirection: TextDirection.ltr,
+                        inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(8)],
+                        onSubmitted: (_) => _submit(),
+                        decoration: InputDecoration(labelText: strings('codeLabel')),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(strings('spamHint'), style: Theme.of(context).textTheme.bodySmall),
+                      _resendRow(strings),
                     ],
                   ] else
                     TextField(
@@ -347,28 +615,40 @@ class _AuthScreenState extends State<AuthScreen> {
                       onSubmitted: (_) => _submit(),
                       decoration: InputDecoration(labelText: strings('password')),
                     ),
-                  if (_notice != null) ...[
+                  if (_noticeEmail != null) ...[
                     const SizedBox(height: 12),
-                    Text(_notice!, style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w600)),
+                    Text(strings('codeSent', {'email': _noticeEmail!}), style: TextStyle(color: LamTokens.of(context).emphasis, fontWeight: FontWeight.w600)),
                   ],
                   if (_error != null) ...[
                     const SizedBox(height: 12),
-                    Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                    Text(_error!.text(strings), style: TextStyle(color: Theme.of(context).colorScheme.error)),
                   ],
                   const SizedBox(height: 18),
                   FilledButton(
                     onPressed: _busy ? null : _submit,
                     child: _busy
                         ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                        : Text(strings(_signUp ? (_codeSent ? 'confirmCode' : 'sendCode') : 'enter')),
+                        : Text(strings(_signUp || _forgot ? (_codeSent ? 'confirmCode' : 'sendCode') : 'enter')),
                   ),
                   const SizedBox(height: 8),
+                  if (!_signUp && !_old)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _forgot = !_forgot;
+                        _error = null;
+                        _noticeEmail = null;
+                        _codeSent = false;
+                        _code.clear();
+                      }),
+                      child: Text(strings(_forgot ? 'backToLogin' : 'forgotPw')),
+                    ),
                   TextButton(
                     onPressed: () => setState(() {
                       _signUp = !_signUp;
+                      _forgot = false;
                       _old = false;
                       _error = null;
-                      _notice = null;
+                      _noticeEmail = null;
                       _codeSent = false;
                       _code.clear();
                     }),
@@ -383,15 +663,25 @@ class _AuthScreenState extends State<AuthScreen> {
                       }),
                       child: Text(strings(_old ? 'emailAccount' : 'oldAccount')),
                     ),
-                  if (kIsWeb)
-                    TextButton.icon(
-                      onPressed: () => launchUrl(Uri.parse(androidDownloadUrl), mode: LaunchMode.externalApplication),
-                      icon: const Icon(Icons.android),
-                      label: Text(strings('installApp')),
+                  if (kIsWeb && isIosDevice() && !isIosInstalled())
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4, left: 16, right: 16),
+                      child: Text(strings('iosInstallHint'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
                     ),
                   if (kIsWeb)
+                    isIosDevice()
+                        ? Padding(
+                            padding: const EdgeInsets.only(top: 8, left: 16, right: 16),
+                            child: Text(strings('iosAndroidOnly'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
+                          )
+                        : TextButton.icon(
+                            onPressed: () => launchUrl(Uri.parse(androidDownloadUrl), mode: LaunchMode.externalApplication),
+                            icon: const Icon(Icons.android),
+                            label: Text(strings('installApp')),
+                          ),
+                  if (kIsWeb)
                     TextButton(
-                      onPressed: () => launchUrl(Uri.base.resolve('/about.html'), mode: LaunchMode.externalApplication),
+                      onPressed: () => launchUrl(Uri.base.resolve('/about.html?lang=${strings.locale}'), mode: LaunchMode.externalApplication),
                       child: Text(strings('aboutLink')),
                     ),
                   const SizedBox(height: 20),
@@ -419,14 +709,13 @@ class UsernameScreen extends StatefulWidget {
 class _UsernameScreenState extends State<UsernameScreen> {
   final _name = TextEditingController();
   bool _busy = false;
-  String? _error;
+  ErrMsg? _error;
 
   Future<void> _save() async {
     final state = AppScope.of(context);
-    final strings = state.strings;
     final value = _name.text.trim().toLowerCase();
     if (!usernamePattern.hasMatch(value)) {
-      setState(() => _error = strings('badUsername'));
+      setState(() => _error = ErrMsg('badUsername'));
       return;
     }
     setState(() {
@@ -436,12 +725,13 @@ class _UsernameScreenState extends State<UsernameScreen> {
     try {
       final ok = await state.api.setUsername(value);
       if (!ok) {
-        if (mounted) setState(() => _error = strings('usernameTaken'));
+        if (mounted) setState(() => _error = ErrMsg('usernameTaken'));
         return;
       }
       await state.refreshProfile();
-    } catch (_) {
-      if (mounted) setState(() => _error = strings('loadFailed'));
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) setState(() => _error = ErrMsg('loadFailed'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -476,7 +766,7 @@ class _UsernameScreenState extends State<UsernameScreen> {
                   ),
                   if (_error != null) ...[
                     const SizedBox(height: 12),
-                    Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                    Text(_error!.text(strings), style: TextStyle(color: Theme.of(context).colorScheme.error)),
                   ],
                   const SizedBox(height: 18),
                   FilledButton(
@@ -514,11 +804,19 @@ class _HomeScreenState extends State<HomeScreen> {
   Timer? _refresh;
   StreamSubscription? _sub;
 
+  /// A newer build on the site, when there is one: shows the update icon.
+  UpdateInfo? _update;
+
+  /// In a browser: the bar at the top offering the newer build.
+  bool _bar = false;
+  Timer? _updateTimer;
+
   @override
   void initState() {
     super.initState();
     _load();
     _askForUpdate();
+    _watchUpdates();
     _e2eeGate();
     _refresh = Timer.periodic(const Duration(seconds: 15), (_) => _load());
     var firstEvent = true;
@@ -544,6 +842,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _refresh?.cancel();
+    _updateTimer?.cancel();
     _sub?.cancel();
     super.dispose();
   }
@@ -559,12 +858,43 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted || !state.api.e2ee.ready) return;
       final moved = await state.api.migratePlainMessages();
       if (moved > 0 && mounted) _load();
-    } catch (_) {}
+    } catch (e, st) { LamLog.instance.record('ui', e, st); }
+  }
+
+  /// A browser keeps running the build it was loaded with. Ask the site every
+  /// minute so a new deploy can show the bar.
+  void _watchUpdates() {
+    if (!kIsWeb) return;
+    _updateTimer = Timer.periodic(const Duration(seconds: 60), (_) => _askForUpdate());
+  }
+
+  /// Reloads into the newest build in a browser; on a phone it opens the site
+  /// so the new APK can be installed over the old one.
+  Future<void> _installUpdate() async {
+    if (kIsWeb) {
+      await hardReload();
+      return;
+    }
+    await _startUpdate();
+  }
+
+  /// Opens the site so the person can download and install the new build.
+  Future<void> _startUpdate() async {
+    final info = _update;
+    if (info == null) return;
+    await launchUrl(Uri.parse(info.url), mode: LaunchMode.externalApplication);
   }
 
   Future<void> _askForUpdate() async {
     final info = await checkForUpdate();
     if (info == null || !mounted) return;
+    if (kIsWeb) {
+      // A bar at the top, not a dialog: one message however many deploys
+      // happened, and one tap takes the newest.
+      if (!_bar) setState(() { _update = info; _bar = true; });
+      return;
+    }
+    setState(() => _update = info);
     final strings = AppScope.of(context).strings;
     final go = await showDialog<bool>(
       context: context,
@@ -577,7 +907,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
     );
-    if (go == true) await launchUrl(Uri.parse(info.url), mode: LaunchMode.externalApplication);
+    if (go == true) await _startUpdate();
   }
 
   Future<void> _load() async {
@@ -586,7 +916,8 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await _loadOnce();
       if (mounted && _loadFailed) setState(() => _loadFailed = false);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
         setState(() {
           _loading = false;
@@ -687,183 +1018,493 @@ class _HomeScreenState extends State<HomeScreen> {
     await _openChat(id, profile.name);
   }
 
+  /// The new-chat screen, a full page from the top like WhatsApp: search, the
+  /// three creation rows, then my people and my groups.
+  Future<void> _chatActions() async {
+    final result = await Navigator.of(context).push<NewChatResult>(
+      MaterialPageRoute(builder: (_) => NewChatPage(chats: _chats)),
+    );
+    if (result == null || !mounted) return;
+    if (result.action == 'person') {
+      final typed = result.username;
+      if (typed == null) {
+        await _startByNumber();
+      } else {
+        await _startWithUsername(typed);
+      }
+    } else if (result.action == 'join') {
+      await _joinGroup();
+    } else if (result.action == 'group') {
+      await _newGroup();
+    } else if (result.action == 'open') {
+      await _openChat(result.id!, result.title ?? '');
+    } else if (result.action == 'refresh') {
+      await _load();
+    }
+  }
+
+  /// A username typed straight into the search. A name that is not registered
+  /// gets the invite dialog instead of nothing happening.
+  Future<void> _startWithUsername(String username) async {
+    final state = AppScope.of(context);
+    final strings = state.strings;
+    final profile = await state.api.findByUsername(username);
+    if (!mounted) return;
+    if (profile == null) {
+      final link = 'https://lamma-chat-3ny.pages.dev';
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(strings('inviteTitle')),
+          content: SelectableText(strings('inviteText', {'link': link})),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: Text(strings('ok'))),
+          ],
+        ),
+      );
+      return;
+    }
+    if (profile.id == state.api.userId) return;
+    final id = await state.api.openDirectWith(profile);
+    if (!mounted) return;
+    await _openChat(id, profile.name);
+  }
+
+  /// New group in two steps like WhatsApp: pick the people, then name it.
   Future<void> _newGroup() async {
     final state = AppScope.of(context);
     final strings = state.strings;
-    final name = TextEditingController();
-    final numbers = TextEditingController();
-    final created = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(strings('newGroup')),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(controller: name, decoration: InputDecoration(labelText: strings('groupName'))),
-            const SizedBox(height: 12),
-            TextField(
-              controller: numbers,
-              autocorrect: false,
-              decoration: InputDecoration(labelText: strings('members'), hintText: strings('usernamesHint')),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(strings('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(strings('ok'))),
-        ],
-      ),
-    );
-    if (created != true || name.text.trim().isEmpty) return;
-    final ids = <String>[];
-    final unknown = <String>[];
-    for (final raw in numbers.text.split(RegExp(r'[,،\n ]'))) {
-      final value = raw.trim();
-      if (value.isEmpty) continue;
-      final profile = await state.api.findByUsername(value);
-      if (profile == null) {
-        unknown.add(value.toLowerCase());
-      } else if (profile.id != state.api.userId) {
-        ids.add(profile.id);
+    final picked = await Navigator.of(context).push<List<Profile>>(MaterialPageRoute(
+      builder: (_) => MemberPickerPage(title: strings('selectMembers'), known: _contacts()),
+    ));
+    if (picked == null || picked.isEmpty || !mounted) return;
+    final name = await Navigator.of(context).push<String>(MaterialPageRoute(
+      builder: (_) => GroupNamePage(members: picked, myName: AppScope.of(context).me?.name),
+    ));
+    if (name == null || !mounted) return;
+    try {
+      final id = await state.api.createGroup(name, [for (final p in picked) p.id]);
+      if (!mounted) return;
+      await _openChat(id, name);
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('somethingWrong'))));
       }
     }
-    if (unknown.isNotEmpty && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(strings('notRegistered', {'numbers': unknown.join(' , ')}))),
-      );
-    }
-    final id = await state.api.createGroup(name.text.trim(), ids);
-    if (!mounted) return;
-    await _openChat(id, name.text.trim());
   }
 
-  String _stamp(BuildContext context, DateTime? at) {
+  /// People I already have a chat with, so the pickers have someone to show.
+  List<Profile> _contacts() {
+    final me = AppScope.of(context).api.userId;
+    final seen = <String, Profile>{};
+    for (final c in _chats) {
+      if (c.isGroup) continue;
+      for (final id in c.memberIds) {
+        if (id == me) continue;
+        final p = c.members[id];
+        if (p != null) seen[id] = p;
+      }
+    }
+    return seen.values.toList()..sort((a, b) => a.name.compareTo(b.name));
+  }
+
+  Future<void> _joinGroup() async {
+    final result = await Navigator.of(context).push<NewChatResult>(MaterialPageRoute(
+      builder: (_) => JoinGroupPage(myGroupIds: {for (final c in _chats) c.id}),
+    ));
+    if (result == null || !mounted) return;
+    if (result.action == 'open') await _openChat(result.id!, result.title ?? '');
+  }
+
+  String _stamp(BuildContext context, DateTime? at, Strings strings) {
     if (at == null) return '';
     final now = DateTime.now();
-    final sameDay = at.year == now.year && at.month == now.month && at.day == now.day;
-    if (sameDay) return TimeOfDay.fromDateTime(at).format(context);
-    return '${at.day}/${at.month}';
+    final d = at.toLocal();
+    final days = DateTime(now.year, now.month, now.day).difference(DateTime(d.year, d.month, d.day)).inDays;
+    if (days == 0) return lamDigits(TimeOfDay.fromDateTime(d).format(context), context);
+    if (days == 1) return strings('yesterday');
+    final sameYear = d.year == now.year;
+    return lamDigits(sameYear ? '${d.day}/${d.month}' : '${d.day}/${d.month}/${d.year}', context);
   }
 
-  @override
+  /// 0 chats, 1 games, 2 settings: the bottom bar Ahmed picked.
+  int _tab = 0;
+
+  void _say(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Widget _tabItem(int index, IconData icon, String label, Color active, Color quiet) {
+    final on = _tab == index;
+    final colour = on ? active : quiet;
+    return Expanded(
+      child: InkWell(
+        onTap: () => setState(() => _tab = index),
+        child: SizedBox(
+          height: 58,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // The selected tab carries a short bar: colour and weight alone
+              // did not read as "selected" in the light theme.
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 150),
+                height: 3,
+                width: on ? 26 : 0,
+                decoration: BoxDecoration(color: active, borderRadius: BorderRadius.circular(2)),
+              ),
+              const SizedBox(height: 5),
+              Icon(icon, size: 24, color: colour),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: colour, fontWeight: on ? FontWeight.w700 : FontWeight.w500),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _card({required Widget child, required Color border, required VoidCallback? onTap}) {
+    final surface = Theme.of(context).colorScheme.surface;
+    return Material(
+      color: surface,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Container(
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(16), border: Border.all(color: border)),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  /// The games tab starts a game from here: pick the game, then the chat.
+  Widget _gamesTab(LamTokens palette, Color border, Color quiet) {
+    final strings = AppScope.of(context).strings;
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+      itemCount: gameKinds.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final g = gameKinds[index];
+        return _card(
+          border: border,
+          onTap: () => _startGameFromTab(g, palette),
+          child: Row(
+            children: [
+              Icon(g.icon, size: 24, color: palette.muted),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(isolateBidi(strings(g.label)), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              ),
+              // chevron_right already mirrors itself (matchTextDirection), so asking for
+              // chevron_left in RTL flipped it back and the arrow pointed away from
+              // the content. One icon, framework does the mirroring.
+              Icon(Icons.chevron_right, size: 20, color: quiet),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _startGameFromTab(GameKind g, LamTokens palette) async {
+    final strings = AppScope.of(context).strings;
+    final state = AppScope.of(context);
+    final me = state.api.userId ?? '';
+    // Two-player games need one opponent, so only one-to-one chats are offered.
+    final targets = _chats.where((c) => !c.isGroup).toList();
+    if (targets.isEmpty) {
+      _say(strings('noChats'));
+      return;
+    }
+    final picked = await showModalBottomSheet<Chat>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheet) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(strings('pickChat'), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+            ),
+            for (final c in targets)
+              ListTile(
+                leading: AvatarCircle(
+                  profile: c.otherProfile(me),
+                  radius: 20,
+                  color: palette.primary,
+                  fallback: const Icon(Icons.person),
+                ),
+                title: Text(isolateBidi(c.titleFor(me, strings('app')))),
+                onTap: () => Navigator.pop(sheet, c),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final other = picked.otherProfile(me);
+    if (other == null) return;
+    try {
+      final game = await state.api.createGame(picked.id, g.kind, players: [me, other.id]);
+      await state.api.sendGame(picked.id, game['id'] as String);
+      await _openChat(picked.id, picked.titleFor(me, strings('app')));
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) _say(strings('uploadFailed'));
+    }
+  }
+
+  Widget _chatsTab(String me, List<Chat> visible, LamTokens palette, Color border, Color quiet) {
+    final strings = AppScope.of(context).strings;
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_loadFailed && _chats.isEmpty) {
+      return Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(strings('loadFailed')),
+          const SizedBox(height: 12),
+          FilledButton(onPressed: () {
+            setState(() => _loading = true);
+            _load();
+          }, child: Text(strings('retry'))),
+        ]),
+      );
+    }
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: visible.isEmpty
+          ? ListView(children: [
+              const SizedBox(height: 90),
+              Center(
+                child: Container(
+                  width: 96,
+                  height: 96,
+                  decoration: BoxDecoration(color: palette.primary.withValues(alpha: 0.12), shape: BoxShape.circle),
+                  child: Icon(Icons.chat_bubble, size: 44, color: palette.emphasis),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Center(
+                child: Text(
+                  strings(_showArchived ? 'archived' : 'noChats'),
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                ),
+              ),
+              if (!_showArchived) ...[
+                const SizedBox(height: 8),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 40),
+                  child: Text(
+                    strings('emptyHint'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 15, height: 1.6, color: quiet),
+                  ),
+                ),
+              ],
+            ])
+          : ListView.separated(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 120),
+              itemCount: visible.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 8),
+              itemBuilder: (context, index) {
+                final chat = visible[index];
+                final title = chat.titleFor(me, strings('app'));
+                return _card(
+                  border: border,
+                  onTap: () => _openChat(chat.id, title),
+                  child: Row(
+                    children: [
+                      AvatarCircle(
+                        profile: chat.otherProfile(me),
+                        radius: 26,
+                        color: palette.avatarSurface,
+                        fallback: chat.isGroup
+                            ? Icon(Icons.groups, color: palette.muted, size: 26)
+                            : Text(title.characters.first, style: TextStyle(color: palette.text, fontSize: 18, fontWeight: FontWeight.w700)),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    isolateBidi(title),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+                                  ),
+                                ),
+                                if (chat.mine?.pinned ?? false) const Padding(padding: EdgeInsetsDirectional.only(start: 4), child: Icon(Icons.push_pin, size: 15)),
+                                if (chat.mine?.muted ?? false) const Padding(padding: EdgeInsetsDirectional.only(start: 4), child: Icon(Icons.notifications_off_outlined, size: 15)),
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              isolateBidi(chat.last == null ? '' : messageSnippet(chat.last!, strings)),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 14, color: quiet),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(_stamp(context, chat.last?.createdAt, strings), style: TextStyle(fontSize: 12, color: quiet)),
+                          const SizedBox(height: 4),
+                          if (chat.unread > 0 && !(chat.mine?.muted ?? false))
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              decoration: BoxDecoration(color: palette.primary, borderRadius: BorderRadius.circular(11)),
+                              child: Text(
+                                lamDigits('${chat.unread}', context),
+                                style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: palette.onPrimary),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     final strings = state.strings;
-    final palette = state.palette;
+    final palette = LamTokens.of(context);
     final brightness = Theme.of(context).brightness;
+    final scheme = Theme.of(context).colorScheme;
     final me = state.api.userId ?? '';
     final visible = _chats.where((c) => (c.mine?.archived ?? false) == _showArchived).toList();
+    final border = Theme.of(context).dividerColor;
+    // Light-theme nav labels read weak on cream at 12px even though the muted
+    // token measured 6.1:1: the glyphs are thin and the size is small. Blend the
+    // body text token down instead, so both themes get the same legibility.
+    final quiet = Color.alphaBlend(scheme.onSurface.withValues(alpha: 0.78), scheme.surface);
 
-    return Scaffold(
+    return Column(
+      children: [
+        if (_bar && _update != null) UpdateBar(text: strings('updateBar'), onTap: _installUpdate),
+        Expanded(
+          child: Scaffold(
       appBar: AppBar(
-        title: Text(strings('app')),
+        title: Text(_tab == 2 ? strings('settings') : (_tab == 1 ? strings('games') : strings('app'))),
         actions: [
-          IconButton(
-            tooltip: strings('archived'),
-            onPressed: () => setState(() => _showArchived = !_showArchived),
-            icon: Icon(_showArchived ? Icons.chat_bubble_outline : Icons.archive_outlined),
-          ),
+          if (_update != null)
+            IconButton(
+              tooltip: strings('updateTitle'),
+              onPressed: _startUpdate,
+              icon: const Icon(Icons.system_update),
+            ),
+          if (_tab == 0)
+            IconButton(
+              tooltip: strings('archived'),
+              onPressed: () => setState(() => _showArchived = !_showArchived),
+              icon: Icon(_showArchived ? Icons.chat_bubble_outline : Icons.archive_outlined),
+            ),
           IconButton(
             tooltip: strings('theme'),
-            onPressed: () {
-              final next = brightness == Brightness.dark ? ThemeMode.light : ThemeMode.dark;
-              state.setThemeMode(next);
-            },
+            onPressed: () => state.setDarkTheme(brightness != Brightness.dark),
             icon: Icon(brightness == Brightness.dark ? Icons.light_mode : Icons.dark_mode),
           ),
-          IconButton(
-            tooltip: strings('settings'),
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen())),
-            icon: const Icon(Icons.settings),
+          PopupMenuButton<String>(
+            tooltip: '',
+            icon: const Icon(Icons.more_vert),
+            onSelected: (value) {
+              if (value == 'group') _newGroup();
+              if (value == 'settings') {
+                Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
+              }
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'group',
+                child: Row(children: [
+                  const Icon(Icons.group_add_outlined, size: 20),
+                  const SizedBox(width: 10),
+                  Text(strings('newGroup')),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'settings',
+                child: Row(children: [
+                  const Icon(Icons.settings_outlined, size: 20),
+                  const SizedBox(width: 10),
+                  Text(strings('settings')),
+                ]),
+              ),
+            ],
           ),
         ],
       ),
-      floatingActionButton: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          FloatingActionButton.small(
-            heroTag: 'group',
-            onPressed: _newGroup,
-            child: const Icon(Icons.group_add_outlined),
-          ),
-          const SizedBox(height: 10),
-          FloatingActionButton.extended(
-            heroTag: 'chat',
-            onPressed: _startByNumber,
-            icon: const Icon(Icons.chat_bubble_outline),
-            label: Text(strings('newChat')),
-          ),
-        ],
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _loadFailed && _chats.isEmpty
-          ? Center(
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Text(strings('loadFailed')),
-                const SizedBox(height: 12),
-                FilledButton(onPressed: () {
-                  setState(() => _loading = true);
-                  _load();
-                }, child: Text(strings('retry'))),
-              ]),
-            )
-          : RefreshIndicator(
-              onRefresh: _load,
-              child: visible.isEmpty
-                  ? ListView(children: [
-                      const SizedBox(height: 120),
-                      Center(child: Text(strings(_showArchived ? 'archived' : 'noChats'))),
-                    ])
-                  : ListView.separated(
-                      padding: const EdgeInsets.only(bottom: 120),
-                      itemCount: visible.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (context, index) {
-                        final chat = visible[index];
-                        final title = chat.titleFor(me, strings('app'));
-                        final color = palette.seed;
-                        return ListTile(
-                          onTap: () => _openChat(chat.id, title),
-                          leading: AvatarCircle(
-                            profile: chat.otherProfile(me),
-                            radius: 26,
-                            color: chat.isGroup ? palette.accent : color,
-                            fallback: chat.isGroup
-                                ? Icon(Icons.groups, color: palette.onAccent, size: 26)
-                                : Text(title.characters.first, style: const TextStyle(color: Colors.white, fontSize: 18)),
-                          ),
-                          title: Row(
-                            children: [
-                              Expanded(child: Text(title, style: const TextStyle(fontWeight: FontWeight.w600))),
-                              if (chat.mine?.pinned ?? false) const Icon(Icons.push_pin, size: 15),
-                              if (chat.mine?.muted ?? false) const Padding(padding: EdgeInsets.only(left: 4), child: Icon(Icons.notifications_off_outlined, size: 15)),
-                            ],
-                          ),
-                          subtitle: Text(
-                            chat.last == null ? '' : messageSnippet(chat.last!, strings),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Text(_stamp(context, chat.last?.createdAt), style: Theme.of(context).textTheme.bodySmall),
-                              const SizedBox(height: 4),
-                              if (chat.unread > 0 && !(chat.mine?.muted ?? false))
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(color: palette.accent, borderRadius: BorderRadius.circular(10)),
-                                  child: Text('${chat.unread}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: palette.onAccent)),
-                                ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(color: scheme.surface, border: Border(top: BorderSide(color: border))),
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: 58,
+            child: Row(
+              children: [
+                _tabItem(0, Icons.chat_bubble, strings('chatsTab'), palette.emphasis, quiet),
+                _tabItem(1, Icons.sports_esports, strings('games'), palette.emphasis, quiet),
+                _tabItem(2, Icons.settings, strings('settings'), palette.emphasis, quiet),
+              ],
             ),
+          ),
+        ),
+      ),
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: _tab == 2
+                ? const SettingsScreen(embedded: true)
+                : _tab == 1
+                ? _gamesTab(palette, border, quiet)
+                : _chatsTab(me, visible, palette, border, quiet),
+          ),
+          // The new-chat button lives in the body, not in the Scaffold's
+          // floating slot: taps in that slot never reached the app on web.
+          if (_tab == 0)
+            PositionedDirectional(
+              end: 16,
+              bottom: 16,
+              child: FloatingActionButton(
+                heroTag: 'chat',
+                shape: const CircleBorder(),
+                backgroundColor: palette.primary,
+                foregroundColor: Colors.white,
+                tooltip: strings('newChat'),
+                onPressed: _chatActions,
+                child: const Icon(Icons.add, size: 30),
+              ),
+            ),
+        ],
+      ),
+    ),
+        ),
+      ],
     );
   }
 }
@@ -930,7 +1571,25 @@ class _ChatScreenState extends State<ChatScreen> {
   bool get _canModerate => _isCreator || _roles[_me] == 'admin';
   bool get _isClosed => _closedAt != null;
   final ScrollController _scroll = ScrollController();
-  int _lastCount = 0;
+
+  /// The app state, kept from the last build so dispose can still reach the
+  /// api. By dispose time the inherited widget is gone and AppScope.of(context)
+  /// returns null, which crashed the screen with a null-check on every close.
+  AppState? _app;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _app = AppScope.of(context);
+  }
+
+  /// Older pages fetched by scrolling up. Kept apart from [_messages], which is
+  /// the live window, so a stream update can never drop them.
+  List<ChatMessage> _older = <ChatMessage>[];
+  bool _loadingOlder = false;
+  bool _noMoreOlder = false;
+  int? _lastNewestId;
+  int _lastPending = 0;
   Timer? _flush;
   bool _uploading = false;
   static const stickerCodes = ['1f600', '1f602', '1f60d', '1f60e', '1f970', '1f62d', '1f621', '1f631', '1f914', '1f973', '1f44d', '1f44f', '1f64f', '1f4aa', '2764_fe0f', '1f525', '1f389', '1f381', '1f31f', '1f355'];
@@ -970,7 +1629,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _openEmojiPanel() async {
     final strings = AppScope.of(context).strings;
-    final palette = AppScope.of(context).palette;
+    final palette = LamTokens.of(context);
     final surface = Theme.of(context).colorScheme.surface;
     final sticker = await showModalBottomSheet<String>(
       context: context,
@@ -985,8 +1644,8 @@ class _ChatScreenState extends State<ChatScreen> {
             child: Column(
               children: [
                 TabBar(
-                  labelColor: palette.seed,
-                  indicatorColor: palette.seed,
+                  labelColor: palette.emphasis,
+                  indicatorColor: palette.emphasis,
                   tabs: [Tab(text: strings('emoji')), Tab(text: strings('stickers'))],
                 ),
                 Expanded(
@@ -1053,7 +1712,8 @@ class _ChatScreenState extends State<ChatScreen> {
     if (sticker == null || !mounted) return;
     try {
       await AppScope.of(context).api.sendSticker(widget.conversationId, sticker);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       _snack(strings('uploadFailed'));
     }
   }
@@ -1093,7 +1753,8 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       final path = await api.uploadMedia(widget.conversationId, bytes, ext, mime);
       await api.sendMedia(conversationId: widget.conversationId, kind: 'voice', path: path, mime: mime, bytes: bytes.length, durationMs: ms);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       _snack(strings('uploadFailed'));
     } finally {
       if (mounted) setState(() => _uploading = false);
@@ -1102,12 +1763,22 @@ class _ChatScreenState extends State<ChatScreen> {
 
   static const int maxUploadBytes = 25 * 1024 * 1024;
 
+  /// File types a chat accepts. Programs and scripts are left out.
+  static const allowedExtensions = <String>[
+    'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'mp4', 'webm', 'mov', 'mp3', 'm4a', 'ogg', 'wav', 'aac',
+    'pdf', 'txt', 'csv', 'rtf', 'zip', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+  ];
+
   Future<void> _attach() async {
     final strings = AppScope.of(context).strings;
     final api = AppScope.of(context).api;
     final picked = await FilePicker.pickFiles();
     if (picked.isEmpty || !mounted) return;
     final file = picked.first;
+    if (!allowedExtensions.contains((file.extension ?? '').toLowerCase())) {
+      _snack(strings('badFileType'));
+      return;
+    }
     final size = (await file.length()) ?? 0;
     if (size > maxUploadBytes) {
       _snack(strings('tooBig', {'size': (size / 1048576).toStringAsFixed(1)}));
@@ -1116,12 +1787,17 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _uploading = true);
     try {
       final bytes = await file.xFile.readAsBytes();
+      if (bytes.length > maxUploadBytes) {
+        _snack(strings('tooBig', {'size': (bytes.length / 1048576).toStringAsFixed(1)}));
+        return;
+      }
       final ext = (file.extension ?? 'bin').toLowerCase();
       final mime = mimeForExtension(ext);
       final kind = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'voice' : 'file';
       final path = await api.uploadMedia(widget.conversationId, bytes, ext, mime);
       await api.sendMedia(conversationId: widget.conversationId, kind: kind, path: path, mime: mime, bytes: size, body: file.name);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       _snack(strings('uploadFailed'));
     } finally {
       if (mounted) setState(() => _uploading = false);
@@ -1178,7 +1854,8 @@ class _ChatScreenState extends State<ChatScreen> {
         try {
           final bytes = await api.openMedia(m);
           await FilePicker.saveFile(fileName: m.body.isEmpty ? 'lamma-file' : m.body, bytes: bytes, mimeType: m.mediaMime ?? 'application/octet-stream');
-        } catch (_) {
+        } catch (e, st) {
+          LamLog.instance.record('ui', e, st);
           _snack(strings('e2eFail'));
         }
       },
@@ -1218,7 +1895,7 @@ class _ChatScreenState extends State<ChatScreen> {
         map.putIfAbsent(r['message_id'] as int, () => {}).putIfAbsent(r['emoji'] as String, () => {}).add(r['user_id'] as String);
       }
       if (mounted) setState(() => _reacts = map);
-    } catch (_) {}
+    } catch (e, st) { LamLog.instance.record('ui', e, st); }
   }
 
   Future<void> _toggleReaction(ChatMessage m, String emoji) async {
@@ -1232,7 +1909,8 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     try {
       has ? await api.unreact(m.id, emoji) : await api.react(m.id, emoji);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       await _loadReactions();
     }
   }
@@ -1330,23 +2008,52 @@ class _ChatScreenState extends State<ChatScreen> {
         await api.sendMedia(conversationId: target.id, kind: m.kind, path: newPath, mime: mime, bytes: bytes.length, body: m.body, durationMs: m.durationMs, forwardedFrom: m.senderId);
       }
       _snack(strings('forwarded'));
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       _snack(strings('uploadFailed'));
     }
   }
 
   String _snippet(ChatMessage m, Strings strings) => messageSnippet(m, strings);
 
+  /// How many people are waiting to be let into this group. Admins only.
+  int _requestCount = 0;
+
+  /// Real members of this chat. Kept apart from _people, which also holds the
+  /// names of people a system line mentions after they have left.
+  Set<String> _memberIds = <String>{};
+
+  Future<void> _refreshRequestCount() async {
+    if (!_isGroup || !_canModerate) return;
+    try {
+      final rows = await AppScope.of(context).api.pendingRequests(widget.conversationId);
+      if (!mounted) return;
+      if (rows.length != _requestCount) setState(() => _requestCount = rows.length);
+    } catch (e, st) { LamLog.instance.record('ui', e, st); }
+  }
+
+  Future<void> _openRequests() async {
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => JoinRequestsPage(chatId: widget.conversationId)),
+    );
+    if (!mounted) return;
+    await _refreshRequestCount();
+    if (changed == true) await _load();
+  }
+
   @override
   void initState() {
     super.initState();
     _load();
+    _refreshRequestCount();
     _flush = Timer.periodic(const Duration(seconds: 3), (_) => _flushPending());
-    _sub = AppScope.of(context).api.watchMessages(widget.conversationId).listen(_onRows)..onError((_) {});
+    _scroll.addListener(_onScrollNearTop);
+    _boot();
     _presence = Timer.periodic(const Duration(seconds: 5), (_) async {
       try {
         if (!mounted) return;
         final api = AppScope.of(context).api;
+        await _refreshRequestCount();
         await api.touchLastSeen();
         if (api.e2ee.ready) {
           await api.e2ee.ensureKeys(widget.conversationId);
@@ -1369,7 +2076,7 @@ class _ChatScreenState extends State<ChatScreen> {
           });
           _loadReactions();
         }
-      } catch (_) {}
+      } catch (e, st) { LamLog.instance.record('ui', e, st); }
     });
   }
 
@@ -1382,8 +2089,48 @@ class _ChatScreenState extends State<ChatScreen> {
     _recordTicker?.cancel();
     _recorder.dispose();
     _sub?.cancel();
-    AppScope.of(context).api.setTyping(widget.conversationId, false);
+    _app?.api.setTyping(widget.conversationId, false);
     super.dispose();
+  }
+
+  /// First page, then the live subscription. Subscribing after the first page
+  /// is what makes the window possible: the stream starts at the oldest id we
+  /// actually loaded instead of at the beginning of the conversation.
+  Future<void> _boot() async {
+    await _load();
+    if (!mounted) return;
+    final since = _messages.isEmpty ? null : _messages.first.id;
+    _sub = AppScope.of(context).api.watchMessages(widget.conversationId, sinceId: since).listen(_onRows)..onError((_) {});
+  }
+
+  void _onScrollNearTop() {
+    if (!_scroll.hasClients) return;
+    if (_scroll.position.pixels > 160) return;
+    _loadOlder();
+  }
+
+  /// One page of history, oldest first, prepended. The newest end is untouched.
+  Future<void> _loadOlder() async {
+    if (_loadingOlder || _noMoreOlder) return;
+    final int? cursor = _older.isNotEmpty
+        ? _older.first.id
+        : (_messages.isEmpty ? null : _messages.first.id);
+    if (cursor == null) return;
+    _loadingOlder = true;
+    try {
+      final page = await AppScope.of(context).api.messages(widget.conversationId, limit: 40, before: cursor);
+      if (!mounted) return;
+      if (page.isEmpty) {
+        _noMoreOlder = true;
+      } else {
+        setState(() => _older = <ChatMessage>[...page, ..._older]);
+        if (page.length < 40) _noMoreOlder = true;
+      }
+    } catch (e, st) {
+      LamLog.instance.record('ui:older', e, st);
+    } finally {
+      _loadingOlder = false;
+    }
   }
 
   void _onRows(List<Map<String, dynamic>> rows) {
@@ -1391,10 +2138,15 @@ class _ChatScreenState extends State<ChatScreen> {
     final messages = rows.map(ChatMessage.fromMap).toList();
     messages.sort((a, b) => a.id.compareTo(b.id));
     if (!mounted) return;
+    final known = _messages.map((m) => m.id).toSet();
+    final freshSystem = messages.any((m) => m.kind == 'system' && !known.contains(m.id));
     setState(() {
       _messages = messages;
       _loading = false;
     });
+    // A new system line can name somebody who is not in _people yet and can
+    // change who counts as a member, so reload the chat once for it.
+    if (freshSystem) _load();
     _loadReactions();
     if (messages.isNotEmpty) api.markRead(widget.conversationId, messages.last.id);
   }
@@ -1413,12 +2165,45 @@ class _ChatScreenState extends State<ChatScreen> {
         people[id] = chat.members[id] ?? await api.profileById(id);
       }
     }
+    // Names for people the chat list did not carry: new members and the
+    // subjects of system lines ("X added Y") must not come out blank.
+    final missing = <String>{};
+    final members = <String>{};
+    if (chat?.isGroup == true) {
+      try {
+        for (final r in await api.memberRows(widget.conversationId)) {
+          final id = r['user_id'] as String;
+          members.add(id);
+          if (!people.containsKey(id)) missing.add(id);
+        }
+      } catch (e, st) {
+        LamLog.instance.record('ui', e, st);
+        members.addAll(chat?.memberIds ?? const <String>[]);
+      }
+    }
+    for (final m in messages) {
+      final s = m.senderId;
+      if (s != null && s.isNotEmpty && !people.containsKey(s)) missing.add(s);
+      final sys = m.system;
+      if (sys == null) continue;
+      final a = sys['actor'] as String?;
+      if (a != null && a.isNotEmpty && !people.containsKey(a)) missing.add(a);
+      for (final t in (sys['targets'] as List?) ?? const []) {
+        if (t is String && t.isNotEmpty && !people.containsKey(t)) missing.add(t);
+      }
+    }
+    for (final id in missing) {
+      try {
+        people[id] = await api.profileById(id);
+      } catch (e, st) { LamLog.instance.record('ui', e, st); }
+    }
     final reads = await api.memberReads(widget.conversationId);
     if (!mounted) return;
     setState(() {
       _messages = messages;
       _hidden = hidden;
       _people = people;
+      _memberIds = members;
       _loading = false;
       _me = me;
       _reads = reads;
@@ -1453,12 +2238,18 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     try {
       await api.sendText(widget.conversationId, text, replyTo: replyId);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      api.noteIfRateLimited(e);
+      if (e is RateLimited && mounted) {
+        // The server named its own wait: say the number instead of "failed".
+        _snack(AppScope.of(context).strings.rateLimitedText(e.seconds));
+      }
       if (mounted) setState(() => _pending.add(text));
     }
     try {
       await api.setTyping(widget.conversationId, false);
-    } catch (_) {}
+    } catch (e, st) { LamLog.instance.record('ui', e, st); }
     _sentTyping = false;
   }
 
@@ -1474,8 +2265,11 @@ class _ChatScreenState extends State<ChatScreen> {
         if (!mounted) return;
         setState(() => _pending.removeAt(0));
       }
-    } catch (_) {
-      // still offline: try again on the next tick
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      api.noteIfRateLimited(e);
+      // Still offline or still cooling down: the text stays queued and the
+      // next tick waits for the server's own interval before it tries again.
     } finally {
       _flushing = false;
     }
@@ -1526,6 +2320,8 @@ class _ChatScreenState extends State<ChatScreen> {
         });
       case 'members':
         await _openMembers();
+      case 'addMember':
+        await _addMember();
       case 'close':
         await state.api.setClosed(widget.conversationId, true);
         if (mounted) setState(() => _closedAt = DateTime.now());
@@ -1537,111 +2333,61 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  /// Group info: who is in the chat, their role, and the actions this user is
-  /// allowed to take. The rules live in the database as well, so a hidden
-  /// button is not the only thing stopping a member from moderating.
+  /// Group info, a full page from the top: who is in the chat, who is an
+  /// admin, and the actions this user is allowed to take. The rules live in the
+  /// database too, so a hidden button is not the only thing stopping a member
+  /// from moderating.
   Future<void> _openMembers() async {
     final state = AppScope.of(context);
-    final strings = state.strings;
-    final api = state.api;
-    final me = api.userId!;
-    final rows = await api.memberRows(widget.conversationId);
-    final people = <String, Profile>{};
-    for (final r in rows) {
-      final id = r['user_id'] as String;
-      people[id] = _people[id] ?? await api.profileById(id);
-    }
-    rows.sort((a, b) {
-      int rank(String role, String id) => id == _createdBy ? 0 : (role == 'admin' ? 1 : 2);
-      return rank(a['role'] as String, a['user_id'] as String)
-          .compareTo(rank(b['role'] as String, b['user_id'] as String));
-    });
-    if (!mounted) return;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (sheet) => ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.72),
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-              child: Text(strings('members'), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
-            ),
-            for (final r in rows)
-              ListTile(
-                title: Text(people[r['user_id']]?.name ?? ''),
-                subtitle: Text([
-                  if (r['user_id'] == _createdBy) strings('creator'),
-                  if (r['role'] == 'admin') strings('admin'),
-                ].join(' · ')),
-                trailing: (r['user_id'] == me)
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Icons.more_vert),
-                        onPressed: () async {
-                          Navigator.pop(sheet);
-                          await _memberAction(r['user_id'] as String, r['role'] as String, people[r['user_id']]?.name ?? '');
-                        },
-                      ),
-              ),
-            const SizedBox(height: 12),
-          ],
-        ),
+    final changed = await Navigator.of(context).push<bool>(MaterialPageRoute(
+      builder: (_) => GroupInfoPage(
+        chatId: widget.conversationId,
+        title: widget.title,
+        createdBy: _createdBy,
+        myRole: _roles[state.api.userId],
+        known: _people.values.toList(),
       ),
-    );
+    ));
+    if (changed == true && mounted) {
+      try {
+        final rows = await state.api.memberRows(widget.conversationId);
+        setState(() => _roles = {for (final r in rows) r['user_id'] as String: r['role'] as String});
+      } catch (e, st) {
+        LamLog.instance.record('ui', e, st);
+        if (mounted) _snack(AppScope.of(context).strings('somethingWrong'));
+      }
+      // The member count in the header comes from _people, so reload it too.
+      await _load();
+    }
   }
 
-  Future<void> _memberAction(String userId, String role, String name) async {
+  Future<void> _addMember() async {
     final state = AppScope.of(context);
     final strings = state.strings;
-    final canDemote = _isCreator && role == 'admin';
-    final canPromote = _isCreator && role == 'member';
-    final canRemove = _isCreator || (_canModerate && role == 'member');
-    final choice = await showModalBottomSheet<String>(
-      context: context,
-      useSafeArea: true,
-      builder: (sheet) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-              child: Text(name, style: const TextStyle(fontWeight: FontWeight.w800)),
-            ),
-            if (canPromote)
-              ListTile(leading: const Icon(Icons.shield_outlined), title: Text(strings('makeAdmin')), onTap: () => Navigator.pop(sheet, 'promote')),
-            if (canDemote)
-              ListTile(leading: const Icon(Icons.remove_moderator_outlined), title: Text(strings('demoteAdmin')), onTap: () => Navigator.pop(sheet, 'demote')),
-            if (canRemove)
-              ListTile(leading: const Icon(Icons.person_remove_outlined), title: Text(strings('removeMember')), onTap: () => Navigator.pop(sheet, 'remove')),
-            const SizedBox(height: 8),
-          ],
-        ),
+    final picked = await Navigator.of(context).push<List<Profile>>(MaterialPageRoute(
+      builder: (_) => MemberPickerPage(
+        title: strings('addMembers'),
+        known: _people.values.toList(),
+        existing: {for (final id in _roles.keys) id: _people[id]?.name ?? ''},
       ),
-    );
-    if (choice == null || !mounted) return;
-    final api = state.api;
-    try {
-      if (choice == 'promote') {
-        await api.setRole(widget.conversationId, userId, 'admin');
-        setState(() => _roles = {..._roles, userId: 'admin'});
-      } else if (choice == 'demote') {
-        await api.setRole(widget.conversationId, userId, 'member');
-        setState(() => _roles = {..._roles, userId: 'member'});
-      } else if (choice == 'remove') {
-        await api.removeMember(widget.conversationId, userId);
-        setState(() {
-          final next = {..._roles};
-          next.remove(userId);
-          _roles = next;
-        });
+    ));
+    if (picked == null || picked.isEmpty || !mounted) return;
+    var failed = 0;
+    for (final p in picked) {
+      try {
+        await state.api.addMember(widget.conversationId, p.id);
+        _roles = {..._roles, p.id: 'member'};
+      } catch (e, st) {
+        LamLog.instance.record('ui', e, st);
+        failed++;
       }
-      _snack(strings('done'));
-    } catch (_) {
+    }
+    if (!mounted) return;
+    if (failed > 0) {
       _snack(strings('somethingWrong'));
+    } else {
+      setState(() {});
+      _snack(strings('done'));
     }
   }
 
@@ -1650,7 +2396,7 @@ class _ChatScreenState extends State<ChatScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
-  String _time(DateTime at) => TimeOfDay.fromDateTime(at).format(context);
+  String _time(DateTime at) => lamDigits(TimeOfDay.fromDateTime(at).format(context), context);
 
   /// The game card grows after its row loads, so the list has to be pushed to
   /// the end again once the card has its real height.
@@ -1664,16 +2410,18 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     final strings = state.strings;
-    final palette = state.palette;
+    final palette = LamTokens.of(context);
     final brightness = Theme.of(context).brightness;
-    final total = _messages.length + _pending.length;
-    if (total != _lastCount) {
-      _lastCount = total;
+    final int? newestId = _messages.isEmpty ? null : _messages.last.id;
+    if (newestId != _lastNewestId || _pending.length != _lastPending) {
+      _lastNewestId = newestId;
+      _lastPending = _pending.length;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
       });
     }
-    final shown = _messages
+    final all = _older.isEmpty ? _messages : <ChatMessage>[..._older, ..._messages];
+    final shown = all
         .where((m) => !_hidden.contains(m.id))
         .where((m) => _query.isEmpty || m.body.toLowerCase().contains(_query.toLowerCase()))
         .toList();
@@ -1687,7 +2435,7 @@ class _ChatScreenState extends State<ChatScreen> {
             if (_typing.isNotEmpty)
               Text(strings('typing'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w400))
             else if (_isGroup)
-              Text(strings('memberCount', {'n': '${_people.length}'}), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w400))
+              Text(strings.membersLabel(_memberIds.length), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w400))
             else
               Builder(builder: (context) {
                 final other = _people.entries.where((e) => e.key != _me).map((e) => e.value).firstOrNull;
@@ -1707,6 +2455,8 @@ class _ChatScreenState extends State<ChatScreen> {
             onSelected: _menu,
             itemBuilder: (context) => [
               if (_isGroup) PopupMenuItem(value: 'members', child: Text(strings('members'))),
+              if (_isGroup && _canModerate)
+                PopupMenuItem(value: 'addMember', child: Text(strings('addMemberToGroup'))),
               if (_isGroup && _canModerate)
                 PopupMenuItem(value: _isClosed ? 'reopen' : 'close', child: Text(strings(_isClosed ? 'reopenGroup' : 'closeGroup'))),
               PopupMenuItem(value: _pinned ? 'unpin' : 'pin', child: Text(strings(_pinned ? 'unpin' : 'pin'))),
@@ -1732,6 +2482,32 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
+          if (_isGroup && _canModerate && _requestCount > 0)
+            Material(
+              color: palette.accent.withValues(alpha: 0.16),
+              child: InkWell(
+                onTap: _openRequests,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+                  child: Row(
+                    children: [
+                      Icon(Icons.person_add_alt_1, size: 18, color: palette.accent),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          strings('requestsCount', {'n': lamDigits('$_requestCount', context)}),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      Text(
+                        strings('review'),
+                        style: TextStyle(color: palette.accent, fontWeight: FontWeight.w800),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
@@ -1764,6 +2540,28 @@ class _ChatScreenState extends State<ChatScreen> {
                             );
                           }
                           final m = shown[index];
+                          if (m.kind == 'system') {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 28),
+                              child: Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                  decoration: BoxDecoration(
+                                    color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.07),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    _systemText(m, strings),
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.75),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
                           final mine = m.senderId == _me;
                           return Align(
                             alignment: mine ? AlignmentDirectional.centerEnd : AlignmentDirectional.centerStart,
@@ -1791,7 +2589,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                                   borderRadius: BorderRadius.circular(12),
                                                   border: Border.all(color: Colors.black.withValues(alpha: 0.08)),
                                                 ),
-                                                child: Text('${e.key} ${e.value.length}', style: const TextStyle(fontSize: 13)),
+                                                child: Text('${e.key} ${lamDigits('${e.value.length}', context)}', style: const TextStyle(fontSize: 13)),
                                               ),
                                             ),
                                         ],
@@ -1811,7 +2609,7 @@ class _ChatScreenState extends State<ChatScreen> {
               decoration: BoxDecoration(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(12),
-                border: BorderDirectional(start: BorderSide(color: palette.seed, width: 4)),
+                border: BorderDirectional(start: BorderSide(color: palette.primary, width: 4)),
               ),
               child: Row(
                 children: [
@@ -1820,8 +2618,8 @@ class _ChatScreenState extends State<ChatScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _replyTo!.senderId == _me ? strings('you') : (_people[_replyTo!.senderId]?.name ?? ''),
-                          style: TextStyle(fontWeight: FontWeight.w700, color: palette.seed, fontSize: 12),
+                          _replyTo!.senderId == _me ? strings('you') : (_people[_replyTo!.senderId ?? '']?.name ?? ''),
+                          style: TextStyle(fontWeight: FontWeight.w700, color: palette.emphasis, fontSize: 12),
                         ),
                         Text(_snippet(_replyTo!, strings), maxLines: 1, overflow: TextOverflow.ellipsis),
                       ],
@@ -1926,22 +2724,36 @@ class _ChatScreenState extends State<ChatScreen> {
       isScrollControlled: true,
       useSafeArea: true,
       builder: (sheet) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Text(strings('games'), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-              ),
-              for (final g in gameKinds)
-                ListTile(
-                  leading: Icon(g.icon),
-                  title: Text(strings(g.label)),
-                  onTap: () => Navigator.pop(sheet, g.kind),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.8),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(strings('games'), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
                 ),
-            ],
+                Flexible(
+                  child: SizedBox(
+                    height: MediaQuery.of(context).size.height * 0.6 < gameKinds.length * 56.0
+                        ? MediaQuery.of(context).size.height * 0.6
+                        : gameKinds.length * 56.0,
+                    child: ListView(
+                      children: [
+                        for (final g in gameKinds)
+                          ListTile(
+                            leading: Icon(g.icon),
+                            title: Text(strings(g.label)),
+                            onTap: () => Navigator.pop(sheet, g.kind),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1955,15 +2767,57 @@ class _ChatScreenState extends State<ChatScreen> {
       // answer; the players only ever send moves.
       final game = await api.createGame(widget.conversationId, kind, players: players);
       await api.sendGame(widget.conversationId, game['id'] as String);
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) _snack(strings('uploadFailed'));
     }
   }
 
-  Widget _bubble(ChatMessage m, bool mine, Palette palette, Brightness brightness, Strings strings) {
-    final bg = mine ? palette.bubbleMine(brightness) : palette.bubbleTheirs(brightness);
+  String _nameOf(String? id) {
+    if (id == null) return '';
+    final p = _people[id];
+    final n = (p?.name ?? '').trim();
+    if (n.isNotEmpty) return n;
+    final u = (p?.username ?? '').trim();
+    return u.isNotEmpty ? u : '';
+  }
+
+  String _systemText(ChatMessage m, Strings strings) {
+    final sys = m.system ?? const <String, dynamic>{};
+    final event = (sys['event'] as String?) ?? '';
+    final actor = _nameOf(sys['actor'] as String?);
+    final targets = ((sys['targets'] as List?) ?? const [])
+        .map((e) => _nameOf(e as String?))
+        .where((n) => n.isNotEmpty)
+        .join(strings('and'));
+    switch (event) {
+      case 'group_created':
+        return strings('sysGroupCreated', {'actor': actor});
+      case 'member_added':
+        return strings('sysMemberAdded', {'actor': actor, 'targets': targets});
+      case 'member_left':
+        return strings('sysMemberLeft', {'actor': actor});
+      case 'member_removed':
+        return strings('sysMemberRemoved', {'actor': actor, 'targets': targets});
+      case 'admin_promoted':
+        return strings('sysAdminPromoted', {'actor': actor, 'targets': targets});
+      case 'admin_dismissed':
+        return strings('sysAdminDismissed', {'actor': actor, 'targets': targets});
+      case 'group_renamed':
+        return strings('sysGroupRenamed', {'actor': actor, 'to': (sys['to'] as String?) ?? ''});
+      case 'group_icon_changed':
+        return strings('sysGroupIcon', {'actor': actor});
+      case 'timer_changed':
+        return strings('sysTimerChanged', {'actor': actor});
+      default:
+        return '';
+    }
+  }
+
+  Widget _bubble(ChatMessage m, bool mine, LamTokens palette, Brightness brightness, Strings strings) {
+    final bg = mine ? palette.outgoingBubble : palette.surface;
     final fg = mine ? Colors.white : Theme.of(context).colorScheme.onSurface;
-    final sender = _people[m.senderId];
+    final sender = _people[m.senderId ?? ''];
 
     if (m.kind == 'sticker') {
       return Padding(
@@ -1979,11 +2833,17 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     if (m.kind == 'game') {
+      final darkCard = brightness == Brightness.dark;
       return Container(
         constraints: const BoxConstraints(maxWidth: 300),
         margin: const EdgeInsets.symmetric(vertical: 4),
         padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(16)),
+        decoration: BoxDecoration(
+          color: darkCard ? palette.surface : Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: darkCard ? Colors.white.withValues(alpha: 0.10) : Theme.of(context).dividerColor),
+          boxShadow: darkCard ? null : [BoxShadow(color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.08), blurRadius: 12, offset: const Offset(0, 3))],
+        ),
         child: GameCard(
           key: ValueKey(m.body),
           gameId: m.body,
@@ -2011,7 +2871,7 @@ class _ChatScreenState extends State<ChatScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (!mine && widget.title.isEmpty && sender != null)
-            Text(sender.name, style: TextStyle(fontSize: 12, color: palette.seed, fontWeight: FontWeight.w700)),
+            Text(sender.name, style: TextStyle(fontSize: 12, color: palette.emphasis, fontWeight: FontWeight.w700)),
           if (m.replyToId != null && !m.deletedForAll)
             Builder(builder: (context) {
               final quoted = _messages.where((x) => x.id == m.replyToId).firstOrNull;
@@ -2021,13 +2881,13 @@ class _ChatScreenState extends State<ChatScreen> {
                 decoration: BoxDecoration(
                   color: fg.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
-                  border: BorderDirectional(start: BorderSide(color: mine ? Colors.white : palette.seed, width: 3)),
+                  border: BorderDirectional(start: BorderSide(color: mine ? Colors.white : palette.primary, width: 3)),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      quoted == null ? '' : (quoted.senderId == _me ? strings('you') : (_people[quoted.senderId]?.name ?? '')),
+                      quoted == null ? '' : (quoted.senderId == _me ? strings('you') : (_people[quoted.senderId ?? '']?.name ?? '')),
                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: fg),
                     ),
                     Text(
@@ -2072,7 +2932,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   return Icon(
                     read ? Icons.done_all : Icons.done,
                     size: 14,
-                    color: read ? const Color(0xFF7FE0FF) : fg.withValues(alpha: 0.7),
+                    color: read ? Theme.of(context).colorScheme.primary : fg.withValues(alpha: 0.7),
                   );
                 }),
               ],
@@ -2087,7 +2947,11 @@ class _ChatScreenState extends State<ChatScreen> {
 // ---------------------------------------------------------------- settings
 
 class SettingsScreen extends StatelessWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.embedded = false});
+
+  /// Draws only the settings rows, so the settings tab can host them. The
+  /// page wrapper stays for the times it is pushed as its own screen.
+  final bool embedded;
 
   Future<void> _changePhoto(BuildContext context) async {
     final state = AppScope.of(context);
@@ -2105,9 +2969,51 @@ class SettingsScreen extends StatelessWidget {
       final path = await state.api.uploadMedia('avatars', await file.xFile.readAsBytes(), ext, mimeForExtension(ext));
       await state.api.updateProfile(avatarUrl: path);
       await state.refreshProfile();
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       messenger.showSnackBar(SnackBar(content: Text(state.strings('uploadFailed'))));
     }
+  }
+
+  /// The error log, on request only. Copy puts it on the clipboard so it can
+  /// be pasted into a message; nothing is uploaded by the app.
+  Future<void> _showErrorLog(BuildContext context) async {
+    final strings = AppScope.of(context).strings;
+    final text = LamLog.instance.asText();
+    await showDialog<void>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text(strings('errorLog')),
+        content: SizedBox(
+          width: 520,
+          child: text.isEmpty
+              ? Text(strings('logEmpty'))
+              : SingleChildScrollView(
+                  child: SelectableText(text, style: const TextStyle(fontSize: 12, height: 1.4)),
+                ),
+        ),
+        actions: [
+          if (text.isNotEmpty)
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: text));
+                if (!dialog.mounted) return;
+                ScaffoldMessenger.of(dialog).showSnackBar(SnackBar(content: Text(strings('logCopied'))));
+              },
+              child: Text(strings('copyLog')),
+            ),
+          if (text.isNotEmpty)
+            TextButton(
+              onPressed: () async {
+                await LamLog.instance.clear();
+                if (dialog.mounted) Navigator.pop(dialog);
+              },
+              child: Text(strings('clearLog')),
+            ),
+          FilledButton(onPressed: () => Navigator.pop(dialog), child: Text(strings('close'))),
+        ],
+      ),
+    );
   }
 
   Future<void> _editStatus(BuildContext context) async {
@@ -2129,14 +3035,117 @@ class SettingsScreen extends StatelessWidget {
     await state.refreshProfile();
   }
 
+  Future<void> _passDialog(BuildContext context, {required String title, required List<String> labels, required Future<String?> Function(List<String> v) onSave, required String doneKey, bool secure = false}) async {
+    final state = AppScope.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final ctrls = [for (final _ in labels) TextEditingController()];
+    String? error;
+    bool busy = false;
+    // Secret phrase on screen: block Android screenshots while the dialog is open.
+    if (secure) await setSecureScreen(true);
+    if (!context.mounted) return;
+    bool? done;
+    try {
+      done = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => StatefulBuilder(
+        builder: (dialog, setS) => AlertDialog(
+          title: Text(title),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              for (var i = 0; i < labels.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: TextField(controller: ctrls[i], obscureText: true, autofocus: i == 0, decoration: InputDecoration(labelText: labels[i])),
+                ),
+              if (error != null)
+                Padding(padding: const EdgeInsets.only(top: 12), child: Text(error!, style: TextStyle(color: Theme.of(dialog).colorScheme.error))),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: busy ? null : () => Navigator.pop(dialog, false), child: Text(state.strings('cancel'))),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setS(() {
+                        busy = true;
+                        error = null;
+                      });
+                      String? err;
+                      try {
+                        err = await onSave([for (final c in ctrls) c.text]);
+                      } catch (e, st) {
+                        LamLog.instance.record('ui', e, st);
+                        err = state.strings('tryLater');
+                      }
+                      if (err == null) {
+                        if (dialog.mounted) Navigator.pop(dialog, true);
+                      } else {
+                        setS(() {
+                          busy = false;
+                          error = err;
+                        });
+                      }
+                    },
+              child: Text(state.strings('save')),
+            ),
+          ],
+        ),
+      ),
+    );
+    } finally {
+      if (secure) await setSecureScreen(false);
+    }
+    if (done == true) messenger.showSnackBar(SnackBar(content: Text(state.strings(doneKey))));
+  }
+
+  Future<void> _changePassword(BuildContext context) {
+    final state = AppScope.of(context);
+    final s = state.strings;
+    return _passDialog(
+      context,
+      title: s('changePassword'),
+      secure: true,
+      labels: [s('currentPassword'), s('newPassword'), s('newPasswordAgain')],
+      doneKey: 'passwordChanged',
+      onSave: (v) async {
+        if (v[1].length < 8) return s('shortPassword');
+        if (v[1] != v[2]) return s('passMismatch');
+        final ok = await state.api.changePassword(v[0], v[1]);
+        return ok ? null : s('wrongCurrentPassword');
+      },
+    );
+  }
+
+  Future<void> _changePhrase(BuildContext context) {
+    final state = AppScope.of(context);
+    final s = state.strings;
+    return _passDialog(
+      context,
+      title: s('changePhrase'),
+      secure: true,
+      labels: [s('currentPhrase'), s('newPhrase'), s('e2ePassAgain')],
+      doneKey: 'phraseChanged',
+      onSave: (v) async {
+        if (!passphraseOk(v[1])) return s('phraseShort');
+        if (v[1] != v[2]) return s('e2eMismatch');
+        try {
+          await state.api.e2ee.changePassphrase(v[0], v[1]);
+        } on SecretBoxAuthenticationError {
+          return s('wrongPhrase');
+        }
+        return null;
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     final strings = state.strings;
 
-    return Scaffold(
-      appBar: AppBar(title: Text(strings('settings'))),
-      body: ListView(
+    final body = ListView(
         children: [
           ListTile(
             leading: InkWell(
@@ -2147,13 +3156,13 @@ class SettingsScreen extends StatelessWidget {
                   AvatarCircle(
                     profile: state.me,
                     radius: 28,
-                    color: state.palette.seed,
+                    color: LamTokens.of(context).primary,
                     fallback: Text((state.me?.name ?? '?').characters.first, style: const TextStyle(color: Colors.white, fontSize: 20)),
                   ),
                   PositionedDirectional(
                     end: -4,
                     bottom: -4,
-                    child: CircleAvatar(radius: 11, backgroundColor: state.palette.accent, child: const Icon(Icons.camera_alt, size: 13, color: Colors.black87)),
+                    child: CircleAvatar(radius: 11, backgroundColor: LamTokens.of(context).accent, child: const Icon(Icons.camera_alt, size: 13, color: Colors.black87)),
                   ),
                 ],
               ),
@@ -2169,6 +3178,18 @@ class SettingsScreen extends StatelessWidget {
           ),
           const Divider(),
           ListTile(
+            leading: const Icon(Icons.lock_outline),
+            title: Text(strings('changePassword')),
+            onTap: () => _changePassword(context),
+          ),
+          if (state.api.e2ee.ready)
+            ListTile(
+              leading: const Icon(Icons.vpn_key_outlined),
+              title: Text(strings('changePhrase')),
+              onTap: () => _changePhrase(context),
+            ),
+          const Divider(),
+          ListTile(
             title: Text(strings('language')),
             trailing: SegmentedButton<bool>(
               segments: const [
@@ -2181,36 +3202,22 @@ class SettingsScreen extends StatelessWidget {
           ),
           ListTile(
             title: Text(strings('theme')),
-            trailing: SegmentedButton<ThemeMode>(
-              segments: [
-                ButtonSegment(value: ThemeMode.system, icon: const Icon(Icons.brightness_auto)),
-                ButtonSegment(value: ThemeMode.light, icon: const Icon(Icons.light_mode)),
-                ButtonSegment(value: ThemeMode.dark, icon: const Icon(Icons.dark_mode)),
+            trailing: SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: true, icon: Icon(Icons.dark_mode)),
+                ButtonSegment(value: false, icon: Icon(Icons.light_mode)),
               ],
-              selected: {state.themeMode},
-              onSelectionChanged: (value) => state.setThemeMode(value.first),
+              selected: {state.dark},
+              onSelectionChanged: (value) => state.setDarkTheme(value.first),
             ),
           ),
           const Divider(),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: Text(strings('palette'), style: Theme.of(context).textTheme.titleSmall),
+          ListTile(
+            leading: const Icon(Icons.bug_report_outlined),
+            title: Text(strings('errorLog')),
+            subtitle: Text(strings.errorLogCount(LamLog.instance.length)),
+            onTap: () => _showErrorLog(context),
           ),
-          ...palettes.map((p) => RadioListTile<String>(
-                value: p.id,
-                groupValue: state.paletteId,
-                onChanged: (value) => state.setPalette(value ?? 'b'),
-                title: Row(
-                  children: [
-                    Container(width: 18, height: 18, decoration: BoxDecoration(color: p.seed, shape: BoxShape.circle)),
-                    const SizedBox(width: 8),
-                    Container(width: 18, height: 18, decoration: BoxDecoration(color: p.accent, shape: BoxShape.circle)),
-                    const SizedBox(width: 12),
-                    Text(strings(p.nameKey)),
-                  ],
-                ),
-              )),
-          const Divider(),
           ListTile(
             title: Text(strings('about')),
             subtitle: Text(strings('aboutBody')),
@@ -2254,7 +3261,7 @@ class SettingsScreen extends StatelessWidget {
             ),
           ],
           ListTile(
-            leading: const Icon(Icons.logout),
+            leading: const LogoutIcon(),
             title: Text(strings('signOut')),
             subtitle: kIsWeb ? null : Text(strings('copyNote')),
             onTap: () {
@@ -2263,11 +3270,16 @@ class SettingsScreen extends StatelessWidget {
             },
           ),
         ],
-      ),
-    );
+      );
+    if (embedded) return body;
+    return Scaffold(appBar: AppBar(title: Text(strings('settings'))), body: body);
   }
 }
 
+
+/// Keeps a name or a preview from dragging the row's direction around: the
+/// text picks its own direction inside the isolate and the row keeps its own.
+String isolateBidi(String text) => text.isEmpty ? text : '\u2068$text\u2069';
 
 /// Direction of a message from its first letter, so an English message in an
 /// Arabic app reads left to right and the other way round.
@@ -2471,6 +3483,22 @@ class _GameCardState extends State<GameCard> {
         widget.onReady?.call();
       }
     }).catchError((_) => null);
+    // Word chain runs on a 60 second turn clock. The server owns the deadline;
+    // this ticker only redraws the countdown and nudges the server when it runs
+    // out, and the server decides who lost.
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final g = _game;
+      if (g == null || g['kind'] != 'wc') return;
+      final st = g['state'];
+      if (st is! Map || st['over'] == true) return;
+      final start = (st['turnStart'] as num?)?.toInt();
+      setState(() => _nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000);
+      if (start != null && !_timeoutSent && _nowSec - start >= 60) {
+        _timeoutSent = true;
+        _move({'a': 'timeout'});
+      }
+    });
     _sub = api.watchGame(widget.gameId).listen((row) {
       if (!mounted) return;
       setState(() => _game = row);
@@ -2483,9 +3511,16 @@ class _GameCardState extends State<GameCard> {
 
   @override
   void dispose() {
+    _tick?.cancel();
+    _input.dispose();
     _sub?.cancel();
     super.dispose();
   }
+
+  final TextEditingController _input = TextEditingController();
+  Timer? _tick;
+  int _nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  bool _timeoutSent = false;
 
   String _gameTitle(Map<String, dynamic> state, Strings strings) {
     switch (_game?['kind']) {
@@ -2503,6 +3538,22 @@ class _GameCardState extends State<GameCard> {
         return strings('forbiddenWord');
       case 'trivia':
         return strings('trivia');
+      case 'c4':
+        return strings('connectFour');
+      case 'db':
+        return strings('dotsBoxes');
+      case 'rpsls':
+        return strings('rpsls');
+      case 'hol':
+        return strings('hol');
+      case 'wc':
+        return strings('wordChain');
+      case 'eg':
+        return strings('emojiGuess');
+      case 'sr':
+        return strings('storyRelay');
+      case 'tq':
+        return strings('twentyQuestions');
       case 'rps':
         return strings('rps');
     }
@@ -2551,9 +3602,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'end'});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': 'abandoned'});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -2569,9 +3621,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'pick', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -2585,8 +3638,14 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'clue', 'choice': clue});
       if (mounted) setState(() => _game = {...g, 'state': next});
-    } catch (_) {
-      if (mounted) setState(() => _game = g);
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) {
+          setState(() => _game = g);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(AppScope.of(context).strings('moveFailed'))),
+          );
+        }
     }
   }
 
@@ -2599,9 +3658,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'guess', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': 'finished'});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -2629,7 +3689,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(
+      status = _status(
         iPick ? (ready ? strings('waitingOther') : strings('pickClues')) : (ready ? strings('yourTurn') : strings('waitingOther')),
         style: TextStyle(fontWeight: FontWeight.w700, color: ink),
       );
@@ -2723,8 +3783,14 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'paint', 'index': index, 'colour': colour});
       if (mounted) setState(() => _game = {...g, 'state': next});
-    } catch (_) {
-      if (mounted) setState(() => _game = g);
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) {
+          setState(() => _game = g);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(AppScope.of(context).strings('moveFailed'))),
+          );
+        }
     }
   }
 
@@ -2737,9 +3803,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'guess', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': 'finished'});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -2764,7 +3831,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(iDraw ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = _status(iDraw ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -2874,9 +3941,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'answer', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -2905,7 +3973,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = _status(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -2916,7 +3984,7 @@ class _GameCardState extends State<GameCard> {
             Icon(Icons.quiz_rounded, size: 18, color: accent),
             const SizedBox(width: 6),
             Expanded(child: Text(strings('trivia'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
-            Text('${(over ? triviaBank.length : index + 1)}/${triviaBank.length}', textDirection: TextDirection.ltr, style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.7))),
+            Text(lamDigits('${(over ? triviaBank.length : index + 1)}/${triviaBank.length}', context), textDirection: TextDirection.ltr, style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.7))),
           ],
         ),
         const SizedBox(height: 8),
@@ -2925,7 +3993,7 @@ class _GameCardState extends State<GameCard> {
           child: Row(
             children: [
               Expanded(child: Text(widget.names[_viewer] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
+              Text(lamDigits('$myScore : $theirScore', context), textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
               Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
             ],
           ),
@@ -2974,9 +4042,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'vote', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -3005,7 +4074,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(myVote == null ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = _status(myVote == null ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     Widget option(String choice) {
@@ -3034,7 +4103,7 @@ class _GameCardState extends State<GameCard> {
             Icon(Icons.compare_arrows_rounded, size: 18, color: accent),
             const SizedBox(width: 6),
             Expanded(child: Text(strings('wouldYouRather'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
-            Text(strings('questionN', {'n': '${(over ? wyrQuestions.length : index + 1)}/${wyrQuestions.length}'}), style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.7))),
+            Text(strings('questionN', {'n': lamDigits('${(over ? wyrQuestions.length : index + 1)}/${wyrQuestions.length}', context)}), style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.7))),
           ],
         ),
         const SizedBox(height: 8),
@@ -3043,7 +4112,7 @@ class _GameCardState extends State<GameCard> {
           child: Row(
             children: [
               Expanded(child: Text(widget.names[_viewer] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
+              Text(lamDigits('$myScore : $theirScore', context), textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
               Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
             ],
           ),
@@ -3072,9 +4141,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'letter', 'choice': letter});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': next['over'] == true ? 'finished' : null});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -3102,7 +4172,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(
+      status = _status(
         iGuess ? strings('yourTurn') : strings('waitingOther'),
         style: TextStyle(fontWeight: FontWeight.w700, color: ink),
       );
@@ -3184,9 +4254,10 @@ class _GameCardState extends State<GameCard> {
     try {
       final next = await api.gameMove(widget.gameId, {'a': 'play', 'index': index});
       if (mounted) setState(() => _game = {...g, 'state': next});
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -3216,7 +4287,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = _status(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -3299,9 +4370,10 @@ class _GameCardState extends State<GameCard> {
         final settled = await api.gameMove(widget.gameId, {'a': 'settle'});
         if (mounted) setState(() => _game = {...g, 'state': settled});
       }
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -3331,7 +4403,7 @@ class _GameCardState extends State<GameCard> {
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
-      status = Text(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = _status(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -3350,7 +4422,7 @@ class _GameCardState extends State<GameCard> {
           child: Row(
             children: [
               Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
+              Text(lamDigits('$myScore : $theirScore', context), textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
               Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
             ],
           ),
@@ -3403,9 +4475,12 @@ class _GameCardState extends State<GameCard> {
   @override
   Widget build(BuildContext context) {
     final strings = AppScope.of(context).strings;
-    final palette = AppScope.of(context).palette;
-    final ink = widget.mine ? Colors.white : Theme.of(context).colorScheme.onSurface;
-    final accent = widget.mine ? Colors.white : palette.seed;
+    final palette = LamTokens.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    // The game card is a light surface for either sender, so the burgundy
+    // palette carries the text and accents instead of the bubble's white.
+    final ink = dark ? Colors.white : palette.primary;
+    final accent = dark ? Colors.white : palette.primary;
     final g = _game;
     if (g == null) {
       return const SizedBox(height: 56, child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))));
@@ -3433,7 +4508,7 @@ class _GameCardState extends State<GameCard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        IgnorePointer(ignoring: settled, child: _gameView(context, state, ink, accent, strings)),
+        IgnorePointer(ignoring: settled && g['kind'] != 'sr', child: _gameView(context, state, ink, accent, strings)),
         if (!settled) ...[
           const SizedBox(height: 2),
           Align(
@@ -3442,10 +4517,11 @@ class _GameCardState extends State<GameCard> {
               onPressed: _busy ? null : _endGame,
               style: TextButton.styleFrom(
                 padding: EdgeInsets.zero,
-                minimumSize: const Size(0, 30),
+                minimumSize: const Size(0, 24),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
-              child: Text(strings('endGame'), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.7))),
+              child: Text(strings('endGame'), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w400)),
             ),
           ),
         ],
@@ -3453,7 +4529,688 @@ class _GameCardState extends State<GameCard> {
     );
   }
 
+  Future<bool> _move(Map<String, dynamic> action) async {
+    final g = _game;
+    if (g == null || _busy) return false;
+    final api = AppScope.of(context).api;
+    final strings = AppScope.of(context).strings;
+    setState(() => _busy = true);
+    try {
+      final next = await api.gameMove(widget.gameId, action);
+      if (mounted) setState(() => _game = {...g, 'state': next});
+      return true;
+    } catch (e) {
+      if (mounted) {
+        final notWord = e.toString().contains('not a word');
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings(notWord ? 'wordNotWord' : 'moveFailed'))));
+      }
+      return false;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _sendText(String action) async {
+    final text = _input.text.trim();
+    final strings = AppScope.of(context).strings;
+    if (text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(strings(action == 'word' ? 'wordHint' : 'guessHint'))));
+      return;
+    }
+    if (action == 'word') {
+      final st = _game?['state'];
+      final need = (st is Map ? st['need'] : null)?.toString() ?? '';
+      final used = (st is Map && st['used'] is List)
+          ? (st['used'] as List).map((e) => e.toString()).toList()
+          : const <String>[];
+      final w = wcNormalize(text);
+      if (w.length < 2) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('wordTooShort'))));
+        return;
+      }
+      if (!RegExp(r'^[\u0621-\u064A\s]+$').hasMatch(text)) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('wordArabicOnly'))));
+        return;
+      }
+      if (used.contains(w)) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('wordUsed'))));
+        return;
+      }
+      if (need.isNotEmpty && !w.startsWith(need)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(strings('wordStartsWith', {'letter': need}))));
+        return;
+      }
+    }
+    final okMove = await _move({'a': action, 'choice': text});
+    if (okMove) _input.clear();
+  }
+
+  /// A turn status line. "Your turn" becomes the orange label; every other
+  /// state keeps the plain text it had.
+  Widget _orangeLabel(String s) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+      decoration: BoxDecoration(color: const Color(0xFFFB923C), borderRadius: BorderRadius.circular(999)),
+      child: Text(s, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: Colors.white)),
+    );
+  }
+
+  Widget _status(String s, {TextStyle? style}) {
+    final strings = AppScope.of(context).strings;
+    if (s == strings('yourTurn')) return _orangeLabel(s);
+    return Text(s, style: style);
+  }
+
+  /// The pale block behind a number or a clue: the palette support tone in
+  /// light mode, a faint accent wash in dark mode.
+  Color _supportFill(BuildContext context, Color accent) {
+    if (Theme.of(context).brightness == Brightness.dark) return accent.withValues(alpha: 0.10);
+    return LamTokens.of(context).avatarSurface;
+  }
+
+  Color _cardLine(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark ? Colors.white.withValues(alpha: 0.18) : const Color(0xFFF3DCE4);
+
+  Widget _gameHeader(String label, Color ink, Color accent) {
+    return Row(
+      children: [
+        Icon(Icons.sports_esports_rounded, size: 18, color: accent),
+        const SizedBox(width: 6),
+        Expanded(child: Text(label, style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
+      ],
+    );
+  }
+
+  Widget _scoreRow(Map<String, dynamic> state, Color ink) {
+    final players = List<String>.from(state['players'] as List);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
+    final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
+    return Row(
+      children: [
+        Expanded(child: Text('${widget.names[_viewer] ?? ''} ${lamDigits('${scores[_viewer] ?? 0}', context)}', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+        Expanded(child: Text('${widget.names[other] ?? ''} ${lamDigits('${scores[other] ?? 0}', context)}', textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+      ],
+    );
+  }
+
+  Widget _endLine(Map<String, dynamic> state, Color ink, Color accent, Strings strings, String waiting) {
+    final winner = state['winner'] as String?;
+    if (state['over'] == true && winner != null) {
+      return Text(winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? ''}),
+          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent));
+    }
+    return _status(state['over'] == true ? strings('tie') : waiting, style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+  }
+
+  Widget _inputRow(String hint, String action, Strings strings, Color ink, Color accent, {bool enabled = true}) {
+    return Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: _input,
+            enabled: enabled && !_busy,
+            textInputAction: TextInputAction.send,
+            onSubmitted: (_) => _sendText(action),
+            decoration: InputDecoration(
+              hintText: hint,
+              isDense: true,
+              filled: true,
+              fillColor: Theme.of(context).brightness == Brightness.dark ? null : Colors.white,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(999), borderSide: BorderSide(color: _cardLine(context))),
+              enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(999), borderSide: BorderSide(color: _cardLine(context))),
+              focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(999), borderSide: BorderSide(color: accent)),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        IconButton(
+          onPressed: enabled && !_busy ? () => _sendText(action) : null,
+          icon: Icon(Icons.send_rounded, color: accent, size: 20),
+        ),
+      ],
+    );
+  }
+
+  Widget _rpslsView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final picks = Map<String, dynamic>.from((state['picks'] as Map?) ?? const {});
+    final picked = picks[_viewer] as String?;
+    final last = state['last'] as Map?;
+    final result = last?['result'] as String?;
+    final resultText = result == null
+        ? ''
+        : result == 'draw'
+            ? strings('tie')
+            : strings('youLost', {'name': widget.names[result.replaceFirst('win:', '')] ?? ''});
+    const moves = ['rock', 'paper', 'scissors', 'lizard', 'spock'];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _gameHeader(strings('rpsls'), ink, accent),
+        const SizedBox(height: 8),
+        _scoreRow(state, ink),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final m in moves)
+              ChoiceChip(
+                label: Text(strings(m)),
+                selected: picked == m,
+                onSelected: state['over'] == true || picked != null || _busy
+                    ? null
+                    : (_) => _move({'a': 'pick', 'choice': m}),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (resultText.isNotEmpty)
+          Text(strings('lastRound', {'result': resultText}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8))),
+        const SizedBox(height: 6),
+        _endLine(state, ink, accent, strings, picked == null ? strings('pickMove') : strings('waitingOther')),
+      ],
+    );
+  }
+
+  Widget _holView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final current = state['current'] as int? ?? 1;
+    final guesses = Map<String, dynamic>.from((state['guesses'] as Map?) ?? const {});
+    final mine = guesses[_viewer] as String?;
+    final last = state['last'] as Map?;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _gameHeader(strings('hol'), ink, accent),
+        const SizedBox(height: 8),
+        _scoreRow(state, ink),
+        const SizedBox(height: 2),
+        Text(strings.holTarget(holTarget), style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.7))),
+        const SizedBox(height: 8),
+        Container(
+          width: double.infinity,
+          height: 76,
+          decoration: BoxDecoration(color: _supportFill(context, accent), borderRadius: BorderRadius.circular(16)),
+          alignment: Alignment.center,
+          child: Text(lamDigits('$current', context), style: TextStyle(fontSize: 34, fontWeight: FontWeight.w800, color: accent)),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            for (final g in ['higher', 'lower'])
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 6),
+                child: FilledButton(
+                  onPressed: state['over'] == true || mine != null || _busy ? null : () => _move({'a': 'guess', 'choice': g}),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: accent,
+                    foregroundColor: Theme.of(context).brightness == Brightness.dark ? Colors.black : Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    minimumSize: const Size(0, 40),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                  ),
+                  child: Text(strings(g), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (last != null)
+          Text(strings('lastCards', {'a': lamDigits('${(last['cards'] as List)[0]}', context), 'b': lamDigits('${(last['cards'] as List)[1]}', context)}),
+              style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8))),
+        const SizedBox(height: 6),
+        _endLine(state, ink, accent, strings, mine == null ? strings('holAsk', {'n': '$current'}) : strings('waitingOther')),
+      ],
+    );
+  }
+
+  Widget _wcView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final chain = List<String>.from((state['chain'] as List?) ?? const []);
+    final need = state['need'] as String? ?? '';
+    final players = List<String>.from(state['players'] as List);
+    final turn = state['turn'] as int? ?? 0;
+    final over = state['over'] == true;
+    final loser = state['loser'] as String?;
+    final winner = (state['winner'] as String?) ??
+        (loser == null ? '' : players.firstWhere((p) => p != loser, orElse: () => ''));
+    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
+    final turnStart = (state['turnStart'] as num?)?.toInt();
+    final int? left = turnStart == null ? null : (60 - (_nowSec - turnStart)).clamp(0, 60);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _gameHeader(strings('wordChain'), ink, accent),
+        const SizedBox(height: 6),
+        Text(chain.join(' ← '), style: TextStyle(fontSize: 13, color: ink)),
+        const SizedBox(height: 8),
+        if (!over) Text(strings('startWith', {'letter': need}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75))),
+        const SizedBox(height: 6),
+        if (!over && myTurn) _inputRow(strings('wordHint'), 'word', strings, ink, accent),
+        const SizedBox(height: 6),
+        if (over && state['reason'] == 'timeout')
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              state['loser'] == _viewer ? strings('timeUpYou') : strings('timeUpOther'),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: ink.withValues(alpha: 0.8)),
+            ),
+          ),
+        if (over && state['reason'] == 'stuck')
+          _status(strings('gameOver'), style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent))
+        else if (over)
+          _status(
+            winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? ''}),
+            style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
+          )
+        else if (myTurn)
+          _orangeLabel(left == null ? strings('yourTurn') : '${strings('yourTurn')} · $left')
+        else
+          _status(
+            left == null ? strings('waitingOther') : '${strings('waitingOther')} · $left',
+            style: TextStyle(fontWeight: FontWeight.w700, color: ink),
+          ),
+      ],
+    );
+  }
+
+  Widget _egView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final clue = state['clue'] as String? ?? '';
+    final guesses = Map<String, dynamic>.from((state['guesses'] as Map?) ?? const {});
+    final mine = guesses[_viewer] as String?;
+    final last = state['last'] as Map?;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _gameHeader(strings('emojiGuess'), ink, accent),
+        const SizedBox(height: 8),
+        _scoreRow(state, ink),
+        const SizedBox(height: 8),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          decoration: BoxDecoration(color: _supportFill(context, accent), borderRadius: BorderRadius.circular(16)),
+          alignment: Alignment.center,
+          child: Text(clue, style: const TextStyle(fontSize: 34)),
+        ),
+        const SizedBox(height: 8),
+        if (last != null)
+          Text(strings('answerIs', {'answer': last['answer'] as String? ?? ''}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8))),
+        if (last != null && (last['guesses'] as Map?)?.containsKey(_viewer) == true)
+          Text(
+            wcNormalize('${(last['guesses'] as Map)[_viewer]}') == wcNormalize(last['answer'] as String? ?? '')
+                ? strings('yourGuessRight', {'guess': '${(last['guesses'] as Map)[_viewer]}'})
+                : strings('yourGuessWrong', {'guess': '${(last['guesses'] as Map)[_viewer]}'}),
+            style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8)),
+          ),
+        const SizedBox(height: 6),
+        if (state['over'] != true && mine == null) _inputRow(strings('guessHint'), 'guess', strings, ink, accent),
+        const SizedBox(height: 6),
+        _endLine(state, ink, accent, strings, mine == null ? strings('yourTurn') : strings('waitingOther')),
+      ],
+    );
+  }
+
+  Future<void> _newStory(List<String> players) async {
+    final g = _game;
+    final conv = g?['conversation_id'] as String?;
+    if (conv == null || _busy) return;
+    final api = AppScope.of(context).api;
+    final strings = AppScope.of(context).strings;
+    setState(() => _busy = true);
+    try {
+      final game = await api.createGame(conv, 'sr', players: players);
+      await api.sendGame(conv, game['id'] as String);
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('uploadFailed'))));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _srView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final lines = List<String>.from((state['lines'] as List?) ?? const []);
+    final players = List<String>.from(state['players'] as List);
+    final turn = state['turn'] as int? ?? 0;
+    final over = state['over'] == true;
+    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _gameHeader(strings('storyRelay'), ink, accent),
+        const SizedBox(height: 6),
+        for (var i = 0; i < lines.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text('${lamDigits('${i + 1}', context)}. ${lines[i]}', style: TextStyle(fontSize: 13, color: ink)),
+          ),
+        const SizedBox(height: 6),
+        if (!over && myTurn) _inputRow(strings('lineHint'), 'line', strings, ink, accent),
+        const SizedBox(height: 6),
+        _status(over ? strings('storyDone') : (myTurn ? strings('yourTurn') : strings('waitingOther')),
+            style: TextStyle(fontWeight: FontWeight.w700, color: ink)),
+        if (over) ...[
+          const SizedBox(height: 4),
+          Text(strings.storyCountText(lines.length), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8))),
+          const SizedBox(height: 2),
+          Wrap(
+            spacing: 12,
+            children: [
+              for (var p = 0; p < players.length; p++)
+                Text(
+                  strings('storyBy', {
+                    'name': widget.names[players[p]] ?? '',
+                    'n': '${[for (var i = 0; i < lines.length; i++) if (i % players.length == p) i].length}',
+                  }),
+                  style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          FilledButton.tonalIcon(
+            onPressed: _busy ? null : () => _newStory(players),
+            icon: const Icon(Icons.menu_book_rounded, size: 18),
+            label: Text(strings('storyNew')),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _tqView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final players = List<String>.from(state['players'] as List);
+    final answerer = state['answerer'] as int? ?? 0;
+    final myIndex = players.indexOf(_viewer);
+    final iAnswer = myIndex == answerer;
+    final asked = List<Map<String, dynamic>>.from((state['asked'] as List?) ?? const []);
+    final turn = state['turn'] as int? ?? 0;
+    final over = state['over'] == true;
+    final myTurn = !over && !iAnswer && players.isNotEmpty && players[turn % players.length] == _viewer;
+    final open = asked.isNotEmpty && asked.last['a'] == null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _gameHeader(strings('twentyQuestions'), ink, accent),
+        const SizedBox(height: 6),
+        Text('${strings('questionsAsked')}: ${lamDigits('${asked.length}', context)}', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75))),
+        const SizedBox(height: 4),
+        if (asked.isNotEmpty)
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 132),
+            child: ListView.builder(
+              reverse: true,
+              shrinkWrap: true,
+              itemCount: asked.length,
+              itemBuilder: (_, i) {
+                final q = asked[asked.length - 1 - i];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 3),
+                  child: Text('${lamDigits('${asked.length - i}', context)}. ${q['q']} — ${q['a'] == null ? '…' : strings(q['a'] == 'yes' ? 'answerYes' : 'answerNo')}',
+                      style: TextStyle(fontSize: 13, color: ink)),
+                );
+              },
+            ),
+          ),
+        const SizedBox(height: 6),
+        if (iAnswer && open)
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final v in ['yes', 'no'])
+                ActionChip(
+                  label: Text(strings(v == 'yes' ? 'answerYes' : 'answerNo')),
+                  onPressed: _busy ? null : () => _move({'a': 'answer', 'choice': v}),
+                ),
+            ],
+          ),
+        if (!over && myTurn && !open) _inputRow(strings('questionHint'), 'ask', strings, ink, accent),
+        const SizedBox(height: 6),
+        if (!iAnswer && !over) _inputRow(strings('guessHint'), 'guess', strings, ink, accent),
+        const SizedBox(height: 6),
+        _status(
+          over
+              ? (state['reveal'] != null ? strings('answerIs', {'answer': state['reveal'] as String}) : strings('tie'))
+              : (iAnswer
+                  ? (open ? strings('answerNow') : strings('waitingOther'))
+                  : (myTurn ? strings('yourTurn') : strings('waitingOther'))),
+          style: TextStyle(fontWeight: FontWeight.w700, color: ink),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _drop(int col) async {
+    final g = _game;
+    if (g == null || _busy) return;
+    final api = AppScope.of(context).api;
+    final strings = AppScope.of(context).strings;
+    setState(() => _busy = true);
+    try {
+      final next = await api.gameMove(widget.gameId, {'a': 'drop', 'col': col});
+      if (mounted) setState(() => _game = {...g, 'state': next});
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _claim(String side, int index) async {
+    final g = _game;
+    if (g == null || _busy) return;
+    final api = AppScope.of(context).api;
+    final strings = AppScope.of(context).strings;
+    setState(() => _busy = true);
+    try {
+      final next = await api.gameMove(widget.gameId, {'a': 'claim', 'side': side, 'index': index});
+      if (mounted) setState(() => _game = {...g, 'state': next});
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('moveFailed'))));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _c4View(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final players = List<String>.from(state['players'] as List);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
+    final board = List<String>.from((state['board'] as List).cast<String>());
+    final turn = state['turn'] as int? ?? 0;
+    final over = state['over'] == true;
+    final winner = state['winner'] as String?;
+    final line = List<int>.from((state['line'] as List?) ?? const []);
+    final myName = widget.names[_viewer] ?? '';
+    final theirName = widget.names[other] ?? '';
+    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
+
+    final Widget status;
+    if (over) {
+      status = Text(
+        winner == null
+            ? strings('tie')
+            : winner == _viewer
+                ? strings('youWon')
+                : strings('youLost', {'name': theirName}),
+        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
+      );
+    } else {
+      status = _status(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.view_column_rounded, size: 18, color: accent),
+            const SizedBox(width: 6),
+            Expanded(child: Text(strings('connectFour'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+            Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+          ],
+        ),
+        const SizedBox(height: 8),
+        GridView.count(
+          crossAxisCount: 7,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          children: [
+            for (var i = 0; i < 42; i++)
+              GestureDetector(
+                onTap: over || !myTurn ? null : () => _drop(i % 7),
+                child: Container(
+                  margin: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: board[i].isEmpty
+                        ? ink.withValues(alpha: widget.mine ? 0.08 : 0.05)
+                        : board[i] == _viewer
+                            ? accent
+                            : ink.withValues(alpha: 0.45),
+                    border: Border.all(
+                      color: line.contains(i) ? accent : ink.withValues(alpha: 0.12),
+                      width: line.contains(i) ? 2 : 1,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        status,
+      ],
+    );
+  }
+
+  Widget _dbView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final players = List<String>.from(state['players'] as List);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
+    final h = List<bool>.from((state['h'] as List).cast<bool>());
+    final v = List<bool>.from((state['v'] as List).cast<bool>());
+    final owners = List<String>.from((state['owners'] as List).cast<String>());
+    final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
+    final turn = state['turn'] as int? ?? 0;
+    final over = state['over'] == true;
+    final winner = state['winner'] as String?;
+    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
+    final theirName = widget.names[other] ?? '';
+    final mineScore = (scores[_viewer] ?? 0) as int;
+    final theirScore = (scores[other] ?? 0) as int;
+
+    // 9 by 9: dots on even rows and columns, edges between them, box owners inside.
+    final cells = <Widget>[];
+    for (var r = 0; r < 9; r++) {
+      for (var c = 0; c < 9; c++) {
+        final evenRow = r.isEven, evenCol = c.isEven;
+        Widget child;
+        if (evenRow && evenCol) {
+          child = Center(child: Container(width: 4, height: 4, decoration: BoxDecoration(shape: BoxShape.circle, color: ink.withValues(alpha: 0.35))));
+        } else if (evenRow) {
+          final idx = (r ~/ 2) * 4 + ((c - 1) ~/ 2);
+          child = GestureDetector(
+            onTap: over || !myTurn || h[idx] ? null : () => _claim('h', idx),
+            child: Container(
+              margin: const EdgeInsets.symmetric(vertical: 6),
+              decoration: BoxDecoration(
+                color: h[idx] ? accent : ink.withValues(alpha: widget.mine ? 0.12 : 0.08),
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+          );
+        } else if (evenCol) {
+          final idx = ((r - 1) ~/ 2) * 5 + (c ~/ 2);
+          child = GestureDetector(
+            onTap: over || !myTurn || v[idx] ? null : () => _claim('v', idx),
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 6),
+              decoration: BoxDecoration(
+                color: v[idx] ? accent : ink.withValues(alpha: widget.mine ? 0.12 : 0.08),
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+          );
+        } else {
+          final box = ((r - 1) ~/ 2) * 4 + ((c - 1) ~/ 2);
+          final owner = owners[box];
+          child = Container(
+            margin: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              color: owner.isEmpty
+                  ? Colors.transparent
+                  : owner == _viewer
+                      ? accent.withValues(alpha: 0.35)
+                      : ink.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(4),
+            ),
+          );
+        }
+        cells.add(child);
+      }
+    }
+
+    final Widget status;
+    if (over) {
+      status = Text(
+        winner == null
+            ? strings('tie')
+            : winner == _viewer
+                ? strings('youWon')
+                : strings('youLost', {'name': theirName}),
+        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
+      );
+    } else {
+      status = _status(myTurn ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.grid_4x4_rounded, size: 18, color: accent),
+            const SizedBox(width: 6),
+            Expanded(child: Text(strings('dotsBoxes'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(child: Text('${widget.names[_viewer] ?? ''} ${lamDigits('$mineScore', context)}', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+            Expanded(child: Text('${widget.names[other] ?? ''} ${lamDigits('$theirScore', context)}', textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+          ],
+        ),
+        const SizedBox(height: 8),
+        AspectRatio(aspectRatio: 1, child: GridView.count(crossAxisCount: 9, physics: const NeverScrollableScrollPhysics(), children: cells)),
+        const SizedBox(height: 8),
+        status,
+      ],
+    );
+  }
+
   Widget _gameView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
+    final kind = _game?['kind'];
+    if (kind == 'rpsls') return _rpslsView(context, state, ink, accent, strings);
+    if (kind == 'hol') return _holView(context, state, ink, accent, strings);
+    if (kind == 'wc') return _wcView(context, state, ink, accent, strings);
+    if (kind == 'eg') return _egView(context, state, ink, accent, strings);
+    if (kind == 'sr') return _srView(context, state, ink, accent, strings);
+    if (kind == 'tq') return _tqView(context, state, ink, accent, strings);
+    if (kind == 'c4') {
+      return _c4View(context, state, ink, accent, strings);
+    }
+    if (kind == 'db') {
+      return _dbView(context, state, ink, accent, strings);
+    }
     if (state.containsKey('deck')) {
       return _memoryView(context, state, ink, accent, strings);
     }
@@ -3503,7 +5260,7 @@ class _GameCardState extends State<GameCard> {
         ],
       );
     } else {
-      status = Text(strings('yourTurn'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = _status(strings('yourTurn'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -3514,7 +5271,7 @@ class _GameCardState extends State<GameCard> {
             Icon(Icons.back_hand_outlined, size: 18, color: accent),
             const SizedBox(width: 6),
             Expanded(child: Text(strings('rps'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
-            Text(strings('roundN', {'n': '${state['round'] ?? 1}'}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.7))),
+            Text(strings('roundN', {'n': lamDigits('${state['round'] ?? 1}', context)}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.7))),
           ],
         ),
         const SizedBox(height: 8),
@@ -3578,4 +5335,22 @@ class _GameCardState extends State<GameCard> {
       ],
     );
   }
+}
+
+
+/// Icons.logout does not carry matchTextDirection, so the framework never
+/// mirrors it and its arrow keeps pointing right in an RTL layout. Every other
+/// directional icon in the app mirrors by itself, so this one is flipped here
+/// rather than at each call site.
+class LogoutIcon extends StatelessWidget {
+  const LogoutIcon({super.key, this.color, this.size = 24});
+
+  final Color? color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Transform.flip(
+        flipX: Directionality.of(context) == TextDirection.rtl,
+        child: Icon(Icons.logout, color: color, size: size),
+      );
 }

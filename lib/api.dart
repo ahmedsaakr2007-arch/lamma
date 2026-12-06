@@ -19,6 +19,7 @@ import 'db_impl_native.dart' if (dart.library.js_interop) 'db_impl_web.dart' as 
 import 'e2e.dart' show envelopePrefix;
 import 'e2e_session.dart';
 import 'local_copy.dart';
+import 'diagnostics.dart';
 
 const supabaseUrl = 'https://ihrpcuwryvsozqrgzvsf.supabase.co';
 const supabaseAnonKey =
@@ -44,12 +45,29 @@ String normalisePhone(String raw) {
   return '+$digits';
 }
 
-/// Columns clients may read. phone_e164 is not granted to anyone but the server.
-const profileCols = 'id,display_name,avatar_url,status_text,last_seen_at,created_at,username';
+/// Columns clients may read from public.profiles. phone_e164, username and
+/// public_key are no longer granted to the client: the signed-in user's own
+/// full row comes from profiles_me, and other people's usernames come from the
+/// find_by_username and search_profiles functions.
+const profileCols = 'id,display_name,avatar_url,status_text,last_seen_at,created_at';
+
+/// Other people's rows come from this view: the table itself no longer grants
+/// phone_e164, username or public_key to the client.
+const publicProfileTable = 'profiles_public';
+
+/// Everything profiles_me returns for the signed-in user.
+const myProfileCols = 'id,phone_e164,display_name,avatar_url,status_text,last_seen_at,created_at,username,public_key';
 
 final usernamePattern = RegExp(r'^[a-z0-9_]{3,20}$');
 
 String emailForPhone(String phoneE164) => '${phoneE164.replaceAll('+', '')}@phone.lamma.app';
+
+/// Raised when an emailed sign-in code is wrong, carrying how many tries are
+/// left so the screen can count down instead of showing a bare error.
+class BadCodeException implements Exception {
+  BadCodeException(this.left);
+  final int left;
+}
 
 class Profile {
   Profile({required this.id, this.phone, this.username, required this.name, this.avatarUrl, this.statusText, this.lastSeenAt});
@@ -113,11 +131,12 @@ class ChatMessage {
     this.locked = false,
     this.readBy = const {},
     this.reactions = const {},
+    this.system,
   });
 
   final int id;
   final String conversationId;
-  final String senderId;
+  final String? senderId;
   final String kind;
   final String body;
   final DateTime createdAt;
@@ -129,6 +148,9 @@ class ChatMessage {
   final String? forwardedFrom;
   final bool deletedForAll;
 
+  /// Server-written system line payload (membership events). Null on normal messages.
+  final Map<String, dynamic>? system;
+
   /// True when the content is sealed and this device has no key for it yet.
   final bool locked;
   final Set<String> readBy;
@@ -139,7 +161,7 @@ class ChatMessage {
   factory ChatMessage.fromMap(Map<String, dynamic> m) => ChatMessage(
         id: m['id'] as int,
         conversationId: m['conversation_id'] as String,
-        senderId: m['sender_id'] as String,
+        senderId: m['sender_id'] as String?,
         kind: (m['kind'] as String?) ?? 'text',
         body: (m['body'] as String?) ?? '',
         createdAt: DateTime.parse(m['created_at'] as String).toLocal(),
@@ -151,6 +173,7 @@ class ChatMessage {
         forwardedFrom: m['forwarded_from'] as String?,
         deletedForAll: (m['deleted_for_all'] as bool?) ?? false,
         locked: m['_e2e'] == 'locked',
+        system: (m['system'] as Map?)?.cast<String, dynamic>(),
       );
 }
 
@@ -190,7 +213,73 @@ class Chat {
   }
 }
 
+/// The server said "too many requests" and named how long to wait. Nothing in
+/// the app retries before then: the wait is the server's, not a guess.
+class RateLimited implements Exception {
+  const RateLimited(this.wait);
+  final Duration wait;
+
+  /// Whole seconds, never below one, so a message can say a real number.
+  int get seconds => wait.inSeconds < 1 ? 1 : wait.inSeconds;
+
+  @override
+  String toString() => 'RateLimited(${wait.inSeconds}s)';
+}
+
 class LammaApi {
+
+  /// Until this moment the app must not call the server again.
+  DateTime? _coolUntil;
+
+  Duration get cooldownLeft {
+    final until = _coolUntil;
+    if (until == null) return Duration.zero;
+    final left = until.difference(DateTime.now());
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  /// Records a rate limit. Keeps the longest wait the server has given us.
+  void _noteRateLimit(Duration wait) {
+    final until = DateTime.now().add(wait);
+    if (_coolUntil == null || until.isAfter(_coolUntil!)) _coolUntil = until;
+    LamLog.instance.record('rate-limit', 'server asked for ${wait.inSeconds}s');
+  }
+
+  /// Fails fast, without a request, while the server's wait is still running.
+  void _throwIfCooling() {
+    final left = cooldownLeft;
+    if (left > Duration.zero) throw RateLimited(left);
+  }
+
+  /// Pulls a Retry-After style number out of whatever the error carries.
+  /// The client library does not expose response headers, so this reads the
+  /// body/details when the server put the interval there, and otherwise uses
+  /// the documented default for that surface.
+  static Duration? _retryAfter(Object? details, {Duration? fallback}) {
+    Object? raw = details;
+    if (details is Map) {
+      raw = details['retry_after'] ?? details['retryAfter'] ?? details['retry'] ?? details['message'];
+    }
+    if (raw != null) {
+      final m = RegExp(r'([0-9]+)').firstMatch('$raw');
+      if (m != null) {
+        final secs = int.tryParse(m.group(1)!);
+        if (secs != null && secs > 0 && secs <= 3600) return Duration(seconds: secs);
+      }
+    }
+    return fallback;
+  }
+
+  /// Recognises the rate-limit shape of a PostgREST error.
+  void noteIfRateLimited(Object e) {
+    if (e is RateLimited) return;
+    if (e is PostgrestException) {
+      final code = e.code ?? '';
+      final looksLimited = code == '429' || e.message.toLowerCase().contains('rate limit') || e.message.toLowerCase().contains('too many');
+      if (looksLimited) _noteRateLimit(_retryAfter(e.details, fallback: const Duration(seconds: 30))!);
+    }
+  }
+
   LammaApi(this._db, {KeyStore? keyStore}) : _keyStore = keyStore ?? SecureKeyStore();
 
   final SupabaseClient _db;
@@ -226,21 +315,72 @@ class LammaApi {
   /// Page 1: mails a 6 digit code to the address. The phone is typed, not
   /// verified; it travels in the user metadata and the sign-up trigger saves it.
   Future<void> sendSignupCode({required String email, required String phone}) async {
-    await _db.auth.signInWithOtp(
-      email: email.trim().toLowerCase(),
-      shouldCreateUser: true,
-      data: {'phone': normalisePhone(phone)},
-    );
+    await _codeCall({'action': 'request', 'purpose': 'signup', 'email': email.trim().toLowerCase(), 'phone': normalisePhone(phone)});
+  }
+
+  /// Calls the code function. The server keeps the code (hashed), counts wrong
+  /// tries and kills the code at 5; the app only ever sees the outcome.
+  Future<Map<String, dynamic>> _codeCall(Map<String, dynamic> body) async {
+    _throwIfCooling();
+    try {
+      final res = await _db.functions.invoke('auth-code', body: body);
+      return Map<String, dynamic>.from((res.data as Map?) ?? const {});
+    } on FunctionException catch (e) {
+      if (e.status == 429) _noteRateLimit(_retryAfter(e.details, fallback: const Duration(seconds: 60))!);
+      final code = switch (e.status) {
+        429 => 'over_email_send_rate_limit',
+        409 => 'email_exists',
+        400 => 'email_address_invalid',
+        _ => 'send_failed',
+      };
+      throw AuthException('code_call_failed', statusCode: '${e.status}', code: code);
+    }
+  }
+
+  AuthException? _codeStatus(Map<String, dynamic> r) {
+    switch (r['status']) {
+      case 'ok':
+        return null;
+      case 'locked':
+        return AuthException('locked', code: 'code_locked');
+      case 'expired':
+        return AuthException('expired', code: 'otp_expired');
+      case 'email_exists':
+        return AuthException('exists', code: 'email_exists');
+      default:
+        return AuthException('bad', code: 'bad_code');
+    }
   }
 
   /// Signs in with the code from the mail. Nothing arrives for a wrong address.
   Future<void> verifyEmailCode(String email, String code) async {
-    await _db.auth.verifyOTP(email: email.trim().toLowerCase(), token: code.trim(), type: OtpType.email);
+    final r = await _codeCall({'action': 'verify', 'email': email.trim().toLowerCase(), 'code': code.trim()});
+    final bad = _codeStatus(r);
+    if (bad != null) throw bad;
+    await _db.auth.verifyOTP(tokenHash: r['token_hash'] as String, type: OtpType.magiclink);
+  }
+
+  /// Sets a new password for the signed-in account (used after a reset code).
+  Future<void> setPassword(String password) async {
+    await _db.auth.updateUser(UserAttributes(password: password));
+  }
+
+  /// Settings: checks the current password first, then sets the new one.
+  Future<bool> changePassword(String current, String next) async {
+    final email = _db.auth.currentUser?.email;
+    if (email == null) return false;
+    try {
+      await _db.auth.signInWithPassword(email: email, password: current);
+    } on AuthException {
+      return false;
+    }
+    await _db.auth.updateUser(UserAttributes(password: next));
+    return true;
   }
 
   /// Mails a code to an existing account (confirms an unconfirmed address).
   Future<void> sendConfirmCode(String email) async {
-    await _db.auth.signInWithOtp(email: email.trim().toLowerCase(), shouldCreateUser: false);
+    await _codeCall({'action': 'request', 'purpose': 'login', 'email': email.trim().toLowerCase()});
   }
 
   /// Page 2. Returns false when the username is taken (nothing else changes).
@@ -254,11 +394,14 @@ class LammaApi {
 
   /// Old phone accounts: attach a real email. A code goes to the new address.
   Future<void> startAddEmail(String email) async {
-    await _db.auth.updateUser(UserAttributes(email: email.trim().toLowerCase()));
+    await _codeCall({'action': 'request', 'purpose': 'email_change', 'email': email.trim().toLowerCase()});
   }
 
   Future<void> confirmAddEmail(String email, String code) async {
-    await _db.auth.verifyOTP(email: email.trim().toLowerCase(), token: code.trim(), type: OtpType.emailChange);
+    final r = await _codeCall({'action': 'verify', 'email': email.trim().toLowerCase(), 'code': code.trim()});
+    final bad = _codeStatus(r);
+    if (bad != null) throw bad;
+    await _db.auth.refreshSession();
     await _db.auth.updateUser(UserAttributes(data: {'email_ok': true}));
   }
 
@@ -298,7 +441,7 @@ class LammaApi {
     if (uid != null) {
       try {
         await _keyStore.delete('lamma_e2e_identity_$uid');
-      } catch (_) {}
+      } catch (e, st) { LamLog.instance.record('api', e, st); }
     }
     e2ee.clear();
     await _db.auth.signOut();
@@ -307,10 +450,14 @@ class LammaApi {
   Future<Profile?> myProfile() async {
     final id = userId;
     if (id == null) return null;
-    final row = await _db.from('profiles').select(profileCols).eq('id', id).maybeSingle();
+    final row = await _db.from('profiles_me').select(myProfileCols).eq('id', id).maybeSingle();
     return row == null ? null : Profile.fromMap(row);
   }
 
+  // NOTE for anyone adding a write here: on TEST, authenticated holds only
+  // column-level grants on public.profiles, so a PATCH that asks for the row
+  // back (Prefer: return=representation, i.e. .update(...).select()) returns
+  // 403 permission denied for table profiles. Updates without .select() work.
   Future<void> updateProfile({String? name, String? status, String? avatarUrl}) async {
     final id = userId;
     if (id == null) return;
@@ -352,7 +499,7 @@ class LammaApi {
   }
 
   Future<Profile> profileById(String id) async {
-    final row = await _db.from('profiles').select(profileCols).eq('id', id).single();
+    final row = await _db.from(publicProfileTable).select(profileCols).eq('id', id).single();
     return Profile.fromMap(row);
   }
 
@@ -389,7 +536,8 @@ class LammaApi {
         keys: SecureKeyStore(),
       );
       _copyFor = me;
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('api', e, st);
       _copy = null;
     } finally {
       // Only clear the marker if it is still ours; another account may have
@@ -407,7 +555,7 @@ class LammaApi {
     try {
       await _opening;
       await _copy?.close();
-    } catch (_) {}
+    } catch (e, st) { LamLog.instance.record('api', e, st); }
     _copy = null;
     _copyFor = null;
   }
@@ -433,7 +581,7 @@ class LammaApi {
       if (memberRows.isEmpty) {
         try {
           await (await _localCopy())?.saveChats([]);
-        } catch (_) {}
+        } catch (e, st) { LamLog.instance.record('api', e, st); }
         return <Chat>[];
       }
       final ids = memberRows.map((r) => r['conversation_id'] as String).toList();
@@ -446,7 +594,7 @@ class LammaApi {
       final profileIds = allMembers.map((r) => r['user_id'] as String).toSet().toList();
       profiles = profileIds.isEmpty
           ? <Map<String, dynamic>>[]
-          : await _db.from('profiles').select(profileCols).inFilter('id', profileIds);
+          : await _db.from(publicProfileTable).select(profileCols).inFilter('id', profileIds);
       try {
         final snaps = [
           for (final c in convRows)
@@ -457,7 +605,7 @@ class LammaApi {
             }
         ];
         await (await _localCopy())?.saveChats(snaps);
-      } catch (_) {}
+      } catch (e, st) { LamLog.instance.record('api', e, st); }
     } catch (e) {
       // Offline or server down: show the private copy when there is one.
       final c = await _localCopy();
@@ -505,7 +653,8 @@ class LammaApi {
       ]);
       if (results[0].isNotEmpty) chat.last = ChatMessage.fromMap(await e2ee.openRow(Map<String, dynamic>.from(results[0].first)));
       chat.unread = results[1].length;
-    } catch (_) {
+    } catch (e, st) {
+      LamLog.instance.record('api', e, st);
       final c = await _localCopy();
       final local = c == null ? <Map<String, dynamic>>[] : await c.loadMessages(chat.id, limit: 1);
       if (local.isEmpty) rethrow;
@@ -590,29 +739,68 @@ class LammaApi {
     if (memberId != userId) await _prepareKeys(conversationId, force: true);
   }
 
+  /// Groups whose title matches [query], so a person can find one to join.
+  Future<List<Map<String, dynamic>>> searchGroups(String query) async {
+    final rows = await _db.rpc('search_groups', params: {'q': query.trim()}) as List;
+    return rows.map((r) => Map<String, dynamic>.from(r as Map)).toList();
+  }
+
+  /// Joining a group is done by a server function because the member table only
+  /// lets admins add people. Returns joined, already or notfound.
+  Future<String> joinGroup(String conversationId) async {
+    final res = await _db.rpc('join_group', params: {'conv': conversationId});
+    final status = (res as String?) ?? '';
+    if (status == 'joined') await _prepareKeys(conversationId);
+    return status;
+  }
+
+  Future<void> addMember(String conversationId, String memberId) async {
+    await _db.from('conversation_members').insert({
+      'conversation_id': conversationId,
+      'user_id': memberId,
+      'role': 'member',
+    });
+    await _prepareKeys(conversationId, force: true);
+  }
+
+  /// People whose username contains [query], so a picker can find someone to
+  /// add without knowing the exact name first.
+  Future<List<Profile>> searchProfiles(String query) async {
+    final name = query.trim().toLowerCase().replaceFirst('@', '');
+    if (name.length < 2) return <Profile>[];
+    final rows = await _db.rpc('search_profiles', params: {'q': name}) as List;
+    return [for (final r in rows) Profile.fromMap(Map<String, dynamic>.from(r as Map))];
+  }
+
+  /// Leaving is just dropping your own member row; the chat stays for the rest.
+  Future<void> leaveGroup(String conversationId) async {
+    await _db.from('conversation_members').delete().eq('conversation_id', conversationId).eq('user_id', userId!);
+  }
+
   /// Best effort: the key is also made on the first send or the next open.
   Future<void> _prepareKeys(String conversationId, {bool force = false}) async {
     try {
       if (e2ee.ready) await e2ee.ensureKeys(conversationId, force: force);
-    } catch (_) {}
+    } catch (e, st) { LamLog.instance.record('api', e, st); }
   }
 
   // ---------- messages ----------
 
-  Future<List<ChatMessage>> messages(String conversationId, {int limit = 60}) async {
+  /// The newest [limit] messages, or the [limit] messages just older than
+  /// [before] (a message id) when paging back. Ids are bigint and increase with
+  /// time, so the id is the cursor: no offsets, nothing skipped or repeated
+  /// while new messages arrive.
+  Future<List<ChatMessage>> messages(String conversationId, {int limit = 60, int? before}) async {
     try {
-      final rows = await _db
-          .from('messages')
-          .select()
-          .eq('conversation_id', conversationId)
-          .order('id', ascending: false)
-          .limit(limit);
+      var query = _db.from('messages').select().eq('conversation_id', conversationId);
+      if (before != null) query = query.lt('id', before);
+      final rows = await query.order('id', ascending: false).limit(limit);
       final opened = await e2ee.openRows(rows.map((r) => Map<String, dynamic>.from(r)).toList());
       try {
         // The phone's own copy is sealed by this device's key, so it keeps the
         // opened text; rows that could not be opened yet are not saved.
         await (await _localCopy())?.saveMessages(conversationId, opened.where((r) => r['_e2e'] != 'locked').toList());
-      } catch (_) {}
+      } catch (e, st) { LamLog.instance.record('api', e, st); }
       return opened.map(ChatMessage.fromMap).toList().reversed.toList();
     } catch (e) {
       final c = await _localCopy();
@@ -655,9 +843,6 @@ class LammaApi {
     return Map<String, dynamic>.from(res as Map);
   }
 
-  Future<void> addGameMove(String gameId, Map<String, dynamic> payload) async {
-    await _db.from('game_moves').insert({'game_id': gameId, 'user_id': userId, 'payload': payload});
-  }
 
   /// The private answer of a guessing game. Only the player who set it can read
   /// this row; the other player's read comes back empty.
@@ -675,11 +860,21 @@ class LammaApi {
   }
 
   /// Realtime feed for one conversation: any insert, update or delete.
-  Stream<List<Map<String, dynamic>>> watchMessages(String conversationId) {
-    return _db.from('messages').stream(primaryKey: ['id']).eq('conversation_id', conversationId).order('id').asyncMap((rows) => e2ee.openRows(rows));
+  /// Live rows for a conversation, from [sinceId] onward.
+  ///
+  /// The window matters: the stream re-reads and re-decrypts every matching row
+  /// on each change, so an unbounded subscription on a long chat costs the whole
+  /// history on every message. The caller passes the oldest id it has loaded,
+  /// which keeps the window equal to what is on screen, and widens it as older
+  /// pages are fetched.
+  Stream<List<Map<String, dynamic>>> watchMessages(String conversationId, {int? sinceId}) {
+    var query = _db.from('messages').stream(primaryKey: ['id']).eq('conversation_id', conversationId);
+    if (sinceId != null) query = query.gte('id', sinceId);
+    return query.order('id').asyncMap((rows) => e2ee.openRows(rows));
   }
 
   Future<ChatMessage> sendText(String conversationId, String body, {int? replyTo, String? forwardedFrom}) async {
+    _throwIfCooling();
     final sealed = await e2ee.encryptText(conversationId, userId!, body);
     final row = await _db.from('messages').insert({
       'conversation_id': conversationId,
@@ -693,6 +888,7 @@ class LammaApi {
   }
 
   Future<ChatMessage> sendGame(String conversationId, String gameId) async {
+    _throwIfCooling();
     final row = await _db.from('messages').insert({
       'conversation_id': conversationId,
       'sender_id': userId,
@@ -703,6 +899,7 @@ class LammaApi {
   }
 
   Future<ChatMessage> sendSticker(String conversationId, String code, {String? forwardedFrom}) async {
+    _throwIfCooling();
     final sealed = await e2ee.encryptText(conversationId, userId!, code);
     final row = await _db.from('messages').insert({
       'conversation_id': conversationId,
@@ -724,6 +921,7 @@ class LammaApi {
     int? durationMs,
     String? forwardedFrom,
   }) async {
+    _throwIfCooling();
     final sealedBody = body.isEmpty ? '' : await e2ee.encryptText(conversationId, userId!, body);
     final row = await _db.from('messages').insert({
       'forwarded_from': forwardedFrom,
@@ -743,7 +941,8 @@ class LammaApi {
     // Profile pictures are shown to everyone and stay readable. Chat files are
     // sealed on the device first: the stored file is random-looking bytes.
     if (conversationId == 'avatars') {
-      final path = '$conversationId/${DateTime.now().microsecondsSinceEpoch}.$extension';
+      // Paths are per user so the storage policy can scope writes to the owner.
+      final path = 'avatars/${userId ?? ''}/${DateTime.now().microsecondsSinceEpoch}.$extension';
       await _db.storage.from('media').uploadBinary(path, bytes, fileOptions: FileOptions(contentType: mime));
       return path;
     }
@@ -752,6 +951,102 @@ class LammaApi {
     await _db.storage.from('media').uploadBinary(path, sealed, fileOptions: const FileOptions(contentType: 'application/octet-stream'));
     return path;
   }
+
+  // ---- group membership: invites and join requests ----
+
+  /// Pending join requests for a group. Admins and the creator only.
+  Future<List<Map<String, dynamic>>> pendingRequests(String conversationId) async {
+    final rows = await _db.rpc('group_pending_requests', params: {'conv': conversationId});
+    return ((rows as List?) ?? const [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<String> decideRequest(String requestId, bool approve) async {
+    final res = await _db.rpc('group_join_decide', params: {'request_id': requestId, 'approve': approve});
+    return (res as String?) ?? '';
+  }
+
+  Future<String> cancelRequest(String requestId) async {
+    final res = await _db.rpc('group_join_cancel', params: {'request_id': requestId});
+    return (res as String?) ?? '';
+  }
+
+  /// Whether new joiners need an admin's approval in this group.
+  Future<bool> approveMembersOn(String conversationId) async {
+    final row = await _db
+        .from('conversations')
+        .select('approve_members')
+        .eq('id', conversationId)
+        .maybeSingle();
+    return row?['approve_members'] == true;
+  }
+
+  /// Admins only: the conversations update policy enforces that server side.
+  Future<void> setApproveMembers(String conversationId, bool on) async {
+    await _db.from('conversations').update({'approve_members': on}).eq('id', conversationId);
+  }
+
+  Future<String> createInvite(String conversationId) async {
+    final res = await _db.rpc('group_invite_create', params: {'conv': conversationId});
+    return (res as String?) ?? '';
+  }
+
+  /// Joins with an invite token. Returns 'joined', 'pending' or the server's
+  /// named error (invite_not_found, group_full, request_pending, ...).
+  Future<String> joinByToken(String token) async {
+    try {
+      final res = await _db.rpc('group_join_request', params: {'token_in': token.trim()});
+      return (res as String?) ?? '';
+    } on PostgrestException catch (e) {
+      return e.message;
+    }
+  }
+
+  /// The group this person's newest join request is still waiting on, if any.
+  Future<String?> pendingJoinConv() async {
+    final rows = await _db
+        .from('group_join_requests')
+        .select('conversation_id')
+        .eq('user_id', userId!)
+        .eq('status', 'pending')
+        .order('requested_at', ascending: false)
+        .limit(1);
+    return rows.isEmpty ? null : rows.first['conversation_id'] as String?;
+  }
+
+  /// This person's newest request state in one group: pending, approved,
+  /// rejected or canceled. Null when there is none.
+  Future<String?> myRequestStatus(String conversationId) async {
+    final rows = await _db
+        .from('group_join_requests')
+        .select('status')
+        .eq('conversation_id', conversationId)
+        .eq('user_id', userId!)
+        .order('requested_at', ascending: false)
+        .limit(1);
+    return rows.isEmpty ? null : rows.first['status'] as String?;
+  }
+
+  /// Fires whenever a join request for this chat changes.
+  RealtimeChannel watchJoinRequests(String conversationId, void Function() onChange) {
+    return _db
+        .channel('join-requests:$conversationId')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'group_join_requests',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'conversation_id',
+            value: conversationId,
+          ),
+          callback: (_) => onChange(),
+        )
+        .subscribe();
+  }
+
+  void unwatch(RealtimeChannel channel) => _db.removeChannel(channel);
 
   Future<String> signedMediaUrl(String path) => _db.storage.from('media').createSignedUrl(path, 3600);
 
@@ -768,8 +1063,9 @@ class LammaApi {
     if (path == null) return Future.error(StateError('no file'));
     return _opened.putIfAbsent(path, () async {
       try {
-        return await e2ee.decryptFile(m.conversationId, m.senderId, await downloadMedia(path));
-      } catch (_) {
+        return await e2ee.decryptFile(m.conversationId, m.senderId ?? '', await downloadMedia(path));
+      } catch (e, st) {
+        LamLog.instance.record('api', e, st);
         _opened.remove(path);
         rethrow;
       }
@@ -781,7 +1077,7 @@ class LammaApi {
   Future<void> deleteMedia(String path) async {
     try {
       await _db.storage.from('media').remove([path]);
-    } catch (_) {}
+    } catch (e, st) { LamLog.instance.record('api', e, st); }
   }
 
   /// Moves this person's own plain messages (written before encryption) into
@@ -825,7 +1121,7 @@ class LammaApi {
           if (stillUsed.isEmpty) await deleteMedia(oldPath);
         }
         moved++;
-      } catch (_) {}
+      } catch (e, st) { LamLog.instance.record('api', e, st); }
     }
     return moved;
   }

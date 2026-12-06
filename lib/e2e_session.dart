@@ -9,6 +9,7 @@ import 'dart:typed_data';
 
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'diagnostics.dart';
 import 'e2e.dart';
 import 'local_copy.dart' show KeyStore;
 
@@ -65,6 +66,11 @@ class E2eeSession {
   /// conversation -> version -> key
   final Map<String, Map<int, Uint8List>> _keys = {};
   final Map<int, MapEntry<String, String>> _plain = {}; // message id -> (ciphertext, plaintext)
+
+  /// One log line per conversation and key version per session: a group with
+  /// many older messages would otherwise fill the whole 120-entry log on a
+  /// single open and push out the errors worth reading.
+  final _loggedGaps = <String>{};
   final Map<String, int> _current = {};
   final Map<String, DateTime> _ensuredAt = {};
   final Map<String, Future<int>> _ensuring = {};
@@ -99,8 +105,7 @@ class E2eeSession {
     if (_uid != uid) clear();
     _uid = uid;
     final backup = await _db.from('key_backups').select('wrapped').eq('user_id', uid).maybeSingle();
-    final profile = await _db.from('profiles').select('public_key').eq('id', uid).maybeSingle();
-    final serverPub = profile?['public_key'] as String?;
+    final serverPub = (await _pubKeys([uid]))[uid];
     if (backup == null || serverPub == null) {
       state = E2eeState.needsSetup;
       return state;
@@ -124,20 +129,35 @@ class E2eeSession {
 
   Future<void> _remember(Identity id) => _store.write(_storeKey(_uid!), jsonEncode({'priv': b64(id.privateKey), 'pub': id.publicB64}));
 
-  Future<void> _publish(Identity id, String passphrase) async {
+  Future<void> _publish(Identity id, String passphrase, {String? recoveryCode}) async {
     final wrapped = await wrapIdentity(id, passphrase);
-    await _db.from('key_backups').upsert({'user_id': _uid, 'wrapped': wrapped, 'updated_at': DateTime.now().toUtc().toIso8601String()});
+    final row = <String, dynamic>{
+      'user_id': _uid,
+      'wrapped': wrapped,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    if (recoveryCode != null) {
+      // A second, independent wrapping of the same identity under the code the
+      // device generated. The server holds both and can open neither.
+      row['recovery'] = await wrapIdentity(id, normalizeRecoveryCode(recoveryCode), iterations: recoveryIterations);
+    }
+    await _db.from('key_backups').upsert(row);
     await _db.from('profiles').update({'public_key': id.publicB64}).eq('id', _uid!);
     _id = id;
     await _remember(id);
     state = E2eeState.ready;
   }
 
-  /// First time: makes the identity and stores it wrapped by the passphrase.
-  Future<void> setup(String passphrase) async {
+  /// First time: makes the identity, stores it wrapped by the passphrase, and
+  /// adds the recovery wrapping. Returns the code, which the caller shows once
+  /// and never sends anywhere: losing it costs nothing until the passphrase is
+  /// forgotten, and then it is the only way back to the same identity.
+  Future<String> setup(String passphrase) async {
     if (!passphraseOk(passphrase)) throw ArgumentError('passphrase too short');
     if (_uid == null) throw const E2eeNotReady('signed out');
-    await _publish(await Identity.generate(), passphrase);
+    final code = generateRecoveryCode();
+    await _publish(await Identity.generate(), passphrase, recoveryCode: code);
+    return code;
   }
 
   /// A new device: opens the backup. Throws when the passphrase is wrong.
@@ -154,7 +174,7 @@ class E2eeSession {
   /// only the old key could open stay closed to this account until another
   /// member seals the chat keys to the new key (it happens when they open the
   /// chat).
-  Future<void> reset(String newPassphrase) async {
+  Future<String> reset(String newPassphrase) async {
     if (!passphraseOk(newPassphrase)) throw ArgumentError('passphrase too short');
     final uid = _uid ?? (throw const E2eeNotReady('signed out'));
     await _db.from('conversation_keys').delete().eq('user_id', uid);
@@ -162,7 +182,38 @@ class E2eeSession {
     _plain.clear();
     _current.clear();
     _ensuredAt.clear();
-    await _publish(await Identity.generate(), newPassphrase);
+    // A new identity, so the old recovery wrapping is replaced: an old code must
+    // never be able to bring back a key this account has abandoned.
+    final code = generateRecoveryCode();
+    await _publish(await Identity.generate(), newPassphrase, recoveryCode: code);
+    return code;
+  }
+
+  /// Whether this account has a recovery wrapping at all, so the screen that
+  /// offers recovery can stay out of the way when there is nothing to recover
+  /// with. A read that fails answers false: no option is better than a dead one.
+  Future<bool> hasRecoveryCode() async {
+    final uid = _uid;
+    if (uid == null) return false;
+    try {
+      final row = await _db.from('key_backups').select('recovery').eq('user_id', uid).maybeSingle();
+      return row?['recovery'] != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Passphrase forgotten, recovery code in hand: the same identity comes back,
+  /// so every message sealed to this device before the reset opens again. The
+  /// recovery wrapping stays as it was, so the same code keeps working.
+  Future<void> recoverWithCode(String code, String newPassphrase) async {
+    if (!passphraseOk(newPassphrase)) throw ArgumentError('passphrase too short');
+    final uid = _uid ?? (throw const E2eeNotReady('signed out'));
+    final row = await _db.from('key_backups').select('recovery').eq('user_id', uid).single();
+    final rec = row['recovery'];
+    if (rec == null) throw const E2eeNotReady('no recovery code was made for this account');
+    final id = await unwrapIdentity(Map<String, dynamic>.from(rec as Map), normalizeRecoveryCode(code));
+    await _publish(id, newPassphrase);
   }
 
   Future<void> changePassphrase(String oldPassphrase, String newPassphrase) async {
@@ -251,8 +302,7 @@ class E2eeSession {
         await _loadMyKeys(conv);
         final members = await _db.from('conversation_members').select('user_id,joined_at').eq('conversation_id', conv);
         final ids = members.map((m) => m['user_id'] as String).toList();
-        final pubRows = await _db.from('profiles').select('id,public_key').inFilter('id', ids);
-        final pubs = {for (final p in pubRows) if (p['public_key'] != null) p['id'] as String: p['public_key'] as String};
+        final pubs = await _pubKeys(ids);
 
         if (cur == 0) {
           final key = newChatKey();
@@ -304,11 +354,44 @@ class E2eeSession {
     }
   }
 
+  /// Public keys as the server holds them: my own from profiles_me, everyone
+  /// else from profiles_public (the table itself no longer grants public_key).
+  /// A refused read yields no keys instead of failing the whole call.
+  Future<Map<String, String>> _pubKeys(List<String> ids) async {
+    if (ids.isEmpty) return const {};
+    final out = <String, String>{};
+    final me = _db.auth.currentUser?.id;
+    if (me != null && ids.contains(me)) {
+      try {
+        final row = await _db.from('profiles_me').select('id,public_key').eq('id', me).maybeSingle();
+        final mine = row?['public_key'] as String?;
+        if (mine != null) out[me] = mine;
+      } catch (e, st) {
+        LamLog.instance.record('e2ee pubkey own row', e, st);
+      }
+    }
+    var rest = ids.where((id) => !out.containsKey(id)).toList();
+    // profiles_public is the intended source; the table itself is a fallback so
+    // the client works whichever of the two the server currently grants.
+    for (final table in const ['profiles_public', 'profiles']) {
+      if (rest.isEmpty) break;
+      try {
+        final rows = await _db.from(table).select('id,public_key').inFilter('id', rest);
+        for (final p in rows) {
+          if (p['public_key'] != null) out[p['id'] as String] = p['public_key'] as String;
+        }
+        rest = rest.where((id) => !out.containsKey(id)).toList();
+      } catch (e, st) {
+        LamLog.instance.record('e2ee pubkey from $table', e, st);
+      }
+    }
+    return out;
+  }
+
   /// The "share history" choice for one member: seals every older version to them.
   Future<void> shareHistoryWith(String conv, String userId) async {
     await _loadMyKeys(conv);
-    final pubRows = await _db.from('profiles').select('id,public_key').eq('id', userId);
-    final pubs = {for (final p in pubRows) if (p['public_key'] != null) p['id'] as String: p['public_key'] as String};
+    final pubs = await _pubKeys([userId]);
     await _sealHeld(conv, userId, pubs);
   }
 
@@ -353,7 +436,7 @@ class E2eeSession {
     }
     final env = Envelope.parse(body);
     final conv = row['conversation_id'] as String;
-    final sender = row['sender_id'] as String;
+    final sender = (row['sender_id'] as String?) ?? '';
     if (env != null && _id != null) {
       try {
         final key = await keyFor(conv, env.version);
@@ -362,7 +445,17 @@ class E2eeSession {
           if (id is int) _plain[id] = MapEntry(body, text);
           return {...row, 'body': text};
         }
-      } catch (_) {}
+      } catch (e, st) {
+        LamLog.instance.record('e2ee open failed', e, st);
+      }
+    }
+    // Locked means this device holds no key for that version, which is either a
+    // version never sealed to us (a member who joined later, until someone
+    // shares history) or a gap worth knowing about. Name it in the log so the
+    // mirror is not silent about a message that will not open.
+    final gap = '$conv|${env?.version}';
+    if (_loggedGaps.add(gap)) {
+      LamLog.instance.record('e2ee no key version', 'conv=$conv version=${env?.version} id=$id');
     }
     return {...row, 'body': '', '_e2e': 'locked'};
   }
@@ -377,7 +470,6 @@ class E2eeSession {
 
   /// A person's public key as the server holds it, for the safety code.
   Future<String?> publicKeyOf(String userId) async {
-    final row = await _db.from('profiles').select('public_key').eq('id', userId).maybeSingle();
-    return row?['public_key'] as String?;
+    return (await _pubKeys([userId]))[userId];
   }
 }

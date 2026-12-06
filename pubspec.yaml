@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+2
+version: 1.0.0+3
 
 environment:
   sdk: ^3.14.0
@@ -78,8 +78,24 @@ flutter:
   assets:
     - assets/sunset.jpg
     - assets/stickers/
+    - assets/theme/lamma-theme-tokens.json
 
   fonts:
+    # Both families are part of the design: Kufi for brand and headings, Sans
+    # for everything else. The token file names them, so they must be bundled
+    # or Arabic silently falls back to the system font.
+    - family: Noto Sans Arabic
+      fonts:
+        - asset: assets/fonts/NotoSansArabic-Regular.ttf
+        - asset: assets/fonts/NotoSansArabic-Bold.ttf
+          weight: 700
+    - family: Noto Kufi Arabic
+      fonts:
+        - asset: assets/fonts/NotoKufiArabic-400.ttf
+        - asset: assets/fonts/NotoKufiArabic-700.ttf
+          weight: 700
+        - asset: assets/fonts/NotoKufiArabic-900.ttf
+          weight: 900
     - family: NotoArabic
       fonts:
         - asset: assets/fonts/NotoSansArabic-Regular.ttf

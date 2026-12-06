@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
 
 import 'api.dart';
+import 'i18n.dart';
 import 'main.dart';
 
 /// Old phone accounts may skip the "add your email" step for this session.
@@ -28,6 +31,7 @@ Gate gateKind({required bool placeholderEmail, required bool hasUsername, requir
 Widget gateFor(AppState state) {
   final api = state.api;
   final me = state.me!;
+  if (state.mustSetPassword) return const SetPasswordScreen();
   switch (gateKind(
     placeholderEmail: api.hasPlaceholderEmail,
     hasUsername: me.username != null,
@@ -80,15 +84,14 @@ class _CompleteScreenState extends State<CompleteScreen> {
   final _user = TextEditingController();
   final _pass = TextEditingController();
   bool _busy = false;
-  String? _error;
+  ErrMsg? _error;
 
   Future<void> _save() async {
     final state = AppScope.of(context);
-    final strings = state.strings;
     final username = _user.text.trim().toLowerCase();
-    if (_name.text.trim().isEmpty) return setState(() => _error = strings('missingName'));
-    if (!usernamePattern.hasMatch(username)) return setState(() => _error = strings('badUsername'));
-    if (_pass.text.length < 8) return setState(() => _error = strings('shortPassword'));
+    if (_name.text.trim().isEmpty) return setState(() => _error = ErrMsg('missingName'));
+    if (!usernamePattern.hasMatch(username)) return setState(() => _error = ErrMsg('badUsername'));
+    if (_pass.text.length < 8) return setState(() => _error = ErrMsg('shortPassword'));
     setState(() {
       _busy = true;
       _error = null;
@@ -96,14 +99,14 @@ class _CompleteScreenState extends State<CompleteScreen> {
     try {
       final ok = await state.api.completeAccount(name: _name.text, username: username, password: _pass.text);
       if (!ok) {
-        if (mounted) setState(() => _error = strings('usernameTaken'));
+        if (mounted) setState(() => _error = ErrMsg('usernameTaken'));
         return;
       }
       await state.refreshProfile();
     } on AuthException catch (e) {
-      if (mounted) setState(() => _error = strings(e.code == 'weak_password' ? 'shortPassword' : 'loadFailed'));
+      if (mounted) setState(() => _error = ErrMsg(e.code == 'weak_password' ? 'shortPassword' : 'loadFailed'));
     } catch (_) {
-      if (mounted) setState(() => _error = strings('loadFailed'));
+      if (mounted) setState(() => _error = ErrMsg('loadFailed'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -150,7 +153,7 @@ class _CompleteScreenState extends State<CompleteScreen> {
       ),
       if (_error != null) ...[
         const SizedBox(height: 12),
-        Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+        Text(_error!.text(strings), style: TextStyle(color: theme.colorScheme.error)),
       ],
       const SizedBox(height: 18),
       FilledButton(onPressed: _busy ? null : _save, child: _busyChild(_busy, strings('createAccount'))),
@@ -175,14 +178,66 @@ class _EmailStepScreenState extends State<EmailStepScreen> {
   final _code = TextEditingController();
   bool _sent = false;
   bool _busy = false;
-  String? _error;
+  ErrMsg? _error;
+  int _resendIn = 0;
+  Timer? _resendTimer;
+
+  @override
+  void dispose() {
+    _resendTimer?.cancel();
+    _email.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  /// The server takes one code per email per minute, so the button counts down.
+  void _startResendCountdown() {
+    _resendTimer?.cancel();
+    _resendIn = 60;
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      setState(() {
+        _resendIn = _resendIn > 0 ? _resendIn - 1 : 0;
+        if (_resendIn == 0) t.cancel();
+      });
+    });
+  }
+
+  Future<void> _resend() async {
+    final state = AppScope.of(context);
+    final email = widget.legacy ? _email.text.trim() : state.api.authEmail;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (widget.legacy) {
+        await state.api.startAddEmail(email);
+      } else {
+        await state.api.sendConfirmCode(email);
+      }
+      if (!mounted) return;
+      setState(() {
+        _sent = true;
+        _startResendCountdown();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final code = e is AuthException ? (e.code ?? '') : '';
+      setState(() => _error = ErrMsg(code == 'email_address_invalid' ? 'badEmail' : 'tryLater'));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _go() async {
     final state = AppScope.of(context);
-    final strings = state.strings;
     final email = widget.legacy ? _email.text.trim() : state.api.authEmail;
-    if (!_sent && (!email.contains('@') || email.length < 5)) return setState(() => _error = strings('badEmail'));
-    if (_sent && _code.text.trim().length < 6) return setState(() => _error = strings('badCode'));
+    if (!_sent && (!email.contains('@') || email.length < 5)) return setState(() => _error = ErrMsg('badEmail'));
+    if (_sent && _code.text.trim().length < 6) return setState(() => _error = ErrMsg('badCode'));
     setState(() {
       _busy = true;
       _error = null;
@@ -205,16 +260,30 @@ class _EmailStepScreenState extends State<EmailStepScreen> {
       }
       await state.refreshProfile();
       if (mounted) setState(() {});
+    } on BadCodeException catch (e) {
+      // The server counts the tries and says how many are left.
+      if (mounted) setState(() => _error = ErrMsg('badCodeLeft', n: e.left));
     } on AuthException catch (e) {
       final key = switch (e.code ?? '') {
         'email_exists' || 'user_already_exists' => 'emailTaken',
         'over_email_send_rate_limit' || 'over_request_rate_limit' => 'tryLater',
         'otp_expired' => 'codeExpired',
+        'code_locked' => 'codeLocked',
+        'bad_code' => 'badCode',
+        'send_failed' => 'tryLater',
         _ => _sent ? 'badCode' : 'badEmail',
       };
-      if (mounted) setState(() => _error = strings(key));
+      if (mounted) {
+        setState(() {
+          _error = ErrMsg(key);
+          if (key == 'codeLocked' || key == 'codeExpired') {
+            _sent = false;
+            _code.clear();
+          }
+        });
+      }
     } catch (_) {
-      if (mounted) setState(() => _error = strings('loadFailed'));
+      if (mounted) setState(() => _error = ErrMsg('loadFailed'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -259,10 +328,20 @@ class _EmailStepScreenState extends State<EmailStepScreen> {
           onSubmitted: (_) => _go(),
           decoration: InputDecoration(labelText: strings('codeLabel')),
         ),
+        const SizedBox(height: 6),
+        Text(strings('spamHint'), style: theme.textTheme.bodySmall),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            onPressed: (_busy || _resendIn > 0) ? null : _resend,
+            icon: const Icon(Icons.refresh, size: 18),
+            label: Text(_resendIn > 0 ? strings('resendIn', {'s': '$_resendIn'}) : strings('resend')),
+          ),
+        ),
       ],
       if (_error != null) ...[
         const SizedBox(height: 12),
-        Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+        Text(_error!.text(strings), style: TextStyle(color: theme.colorScheme.error)),
       ],
       const SizedBox(height: 18),
       FilledButton(onPressed: _busy ? null : _go, child: _busyChild(_busy, strings(_sent ? 'confirmCode' : 'sendCode'))),
@@ -275,6 +354,72 @@ class _EmailStepScreenState extends State<EmailStepScreen> {
           child: Text(strings('later')),
         ),
       TextButton(onPressed: () => state.signOut(), child: Text(strings('signOut'))),
+    ]);
+  }
+}
+
+
+/// After a reset code: the person must choose a new password before the app opens.
+class SetPasswordScreen extends StatefulWidget {
+  const SetPasswordScreen({super.key});
+
+  @override
+  State<SetPasswordScreen> createState() => _SetPasswordScreenState();
+}
+
+class _SetPasswordScreenState extends State<SetPasswordScreen> {
+  final _a = TextEditingController();
+  final _b = TextEditingController();
+  bool _busy = false;
+  ErrMsg? _error;
+
+  Future<void> _save() async {
+    final state = AppScope.of(context);
+    if (_a.text.length < 8) {
+      setState(() => _error = ErrMsg('shortPassword'));
+      return;
+    }
+    if (_a.text != _b.text) {
+      setState(() => _error = ErrMsg('passMismatch'));
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await state.api.setPassword(_a.text);
+      state.passwordSet();
+    } on AuthException catch (e) {
+      // The server refuses the password the account already has: say that,
+      // not the catch-all "too many attempts".
+      final key = e.code == 'same_password' ? 'samePassword' : 'tryLater';
+      if (mounted) setState(() => _error = ErrMsg(key));
+    } catch (_) {
+      if (mounted) setState(() => _error = ErrMsg('tryLater'));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppScope.of(context);
+    final s = state.strings;
+    return _shell(context, [
+      Text(s('resetTitle'), style: Theme.of(context).textTheme.headlineSmall),
+      const SizedBox(height: 8),
+      Text(s('resetBody')),
+      const SizedBox(height: 18),
+      TextField(controller: _a, obscureText: true, autofocus: true, decoration: InputDecoration(labelText: s('newPassword'))),
+      const SizedBox(height: 12),
+      TextField(controller: _b, obscureText: true, onSubmitted: (_) => _save(), decoration: InputDecoration(labelText: s('newPasswordAgain'))),
+      if (_error != null) ...[
+        const SizedBox(height: 12),
+        Text(_error!.text(s), style: TextStyle(color: Theme.of(context).colorScheme.error)),
+      ],
+      const SizedBox(height: 18),
+      FilledButton(onPressed: _busy ? null : _save, child: _busyChild(_busy, s('savePassword'))),
     ]);
   }
 }

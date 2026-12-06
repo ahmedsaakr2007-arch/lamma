@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "defaultTheme": "dark",
+  "themeSelection": {
+    "location": "settings",
+    "options": [
+      "dark",
+      "light"
+    ],
+    "persistSelection": true
+  },
+  "themes": {
+    "dark": {
+      "background": "#170E13",
+      "surface": "#25171F",
+      "primary": "#6C1A2C",
+      "accent": "#C9A05A",
+      "text": "#F7EDE3",
+      "muted": "#B8A6AF",
+      "danger": "#F08087",
+      "success": "#83C5A2"
+    },
+    "light": {
+      "background": "#F7EDE3",
+      "surface": "#FFFAF5",
+      "primary": "#6C1A2C",
+      "accent": "#806016",
+      "text": "#38121F",
+      "muted": "#725865",
+      "danger": "#AF263D",
+      "success": "#286447"
+    }
+  },
+  "typography": {
+    "scale": {
+      "brand": {
+        "fontFamily": "Noto Kufi Arabic",
+        "fontSizeSp": 32,
+        "lineHeightSp": 52,
+        "fontWeight": 900
+      },
+      "heading": {
+        "fontFamily": "Noto Kufi Arabic",
+        "fontSizeSp": 24,
+        "lineHeightSp": 40,
+        "fontWeight": 700
+      },
+      "listTitle": {
+        "fontFamily": "Noto Sans Arabic",
+        "fontSizeSp": 17,
+        "lineHeightSp": 28,
+        "fontWeight": 600
+      },
+      "body": {
+        "fontFamily": "Noto Sans Arabic",
+        "fontSizeSp": 16,
+        "lineHeightSp": 28,
+        "fontWeight": 400
+      },
+      "button": {
+        "fontFamily": "Noto Sans Arabic",
+        "fontSizeSp": 15,
+        "lineHeightSp": 26,
+        "fontWeight": 600
+      },
+      "caption": {
+        "fontFamily": "Noto Sans Arabic",
+        "fontSizeSp": 12,
+        "lineHeightSp": 22,
+        "fontWeight": 400
+      }
+    },
+    "arabicBodyLineHeightRatio": 1.75,
+    "respectSystemFontScaling": true,
+    "interfaceNumerals": "arabic-indic",
+    "phoneAndLinkDirection": "ltr",
+    "layoutDirection": "rtl"
+  },
+  "componentTokens": {
+    "dark": {
+      "divider": "#3A2833",
+      "outgoingBubble": "#481A2B",
+      "avatarSurface": "#422735",
+      "onPrimary": "#F7EDE3",
+      "onAccent": "#170E13",
+      "fieldFill": "#25171F",
+      "fieldBorder": "#7A6672",
+      "fieldBorderWidth": 1
+    },
+    "light": {
+      "divider": "#DCCBD1",
+      "outgoingBubble": "#EAD6DC",
+      "avatarSurface": "#E5D2D9",
+      "onPrimary": "#F7EDE3",
+      "onAccent": "#F7EDE3",
+      "fieldFill": "#FFFAF5",
+      "fieldBorder": "#A6798A",
+      "fieldBorderWidth": 1
+    }
+  },
+  "componentNotes": {
+    "fieldBorder": "Surface-on-cream fields keep the surface fill and add a 1px fieldBorder. A deeper fill cannot reach a 3:1 boundary ratio without turning heavy (a tan fill at #DCC3B2 is still only 1.46:1 against the cream background), so the border carries the edge. Applied to search fields, composers, chips and empty-state cards in both themes. Modal sheets sit on a scrim, so their edge needs no border and stays plain surface.",
+    "onPrimary": "Labels and icons on primary fills stay cream in both themes."
+  },
+  "brandAsset": {
+    "cream": "#F7EDE3",
+    "gold": "#C9A05A",
+    "burgundyTop": "#6C1A2C",
+    "burgundyBottom": "#3E0A17",
+    "note": "The approved app-icon artwork stays unchanged. The semantic light accent is darker for readable UI text, not a recoloring of the store icon."
+  }
+}
