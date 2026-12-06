@@ -1,12 +1,14 @@
 name: Android release APK (signed)
 
-# Push to main builds and checks; pushing a v* tag also publishes a release.
-# Manual runs build only. No pull_request trigger: this repository is public, and a
+# Push to main builds and checks. Publishing a release in the GitHub web page builds the
+# tagged commit and attaches the APK to that release as lamma.apk. Manual runs build only.
+# No pull_request trigger: this repository is public, and a
 # pull_request event from a fork must never reach these secrets.
 on:
   push:
     branches: [main]
-    tags: ['v*']
+  release:
+    types: [published]
   workflow_dispatch:
 
 # The build job only reads. The release job is the one place that gets write access,
@@ -122,9 +124,9 @@ jobs:
           rm -f "${RUNNER_TEMP}/lamma-release.jks" "${RUNNER_TEMP}/certs.txt"
 
   release:
-    # Tags only. A push to main or a manual run stops at the build job above.
+    # Published releases only. A push to main or a manual run stops at the build job above.
     needs: apk
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -142,14 +144,12 @@ jobs:
           test -s out/lamma.apk
           echo "sha256 $(sha256sum out/lamma.apk | cut -d' ' -f1), $(stat -c%s out/lamma.apk) bytes" >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Create the release with the APK
+      - name: Attach the APK to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          gh release create "${TAG}" out/lamma.apk \
+          gh release upload "${TAG}" out/lamma.apk \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "Lamma ${TAG}" \
-            --notes "Android build for ${TAG}. arm64 only: a 32-bit device cannot install it. Signed with the Lamma release key." \
-            --verify-tag
+            --clobber
