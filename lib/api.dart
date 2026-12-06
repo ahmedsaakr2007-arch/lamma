@@ -11,8 +11,14 @@ library;
 
 import 'dart:async';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'db_impl_native.dart' if (dart.library.js_interop) 'db_impl_web.dart' as dbimpl;
+import 'e2e.dart' show envelopePrefix;
+import 'e2e_session.dart';
+import 'local_copy.dart';
 
 const supabaseUrl = 'https://ihrpcuwryvsozqrgzvsf.supabase.co';
 const supabaseAnonKey =
@@ -38,13 +44,19 @@ String normalisePhone(String raw) {
   return '+$digits';
 }
 
+/// Columns clients may read. phone_e164 is not granted to anyone but the server.
+const profileCols = 'id,display_name,avatar_url,status_text,last_seen_at,created_at,username';
+
+final usernamePattern = RegExp(r'^[a-z0-9_]{3,20}$');
+
 String emailForPhone(String phoneE164) => '${phoneE164.replaceAll('+', '')}@phone.lamma.app';
 
 class Profile {
-  Profile({required this.id, required this.phone, required this.name, this.avatarUrl, this.statusText, this.lastSeenAt});
+  Profile({required this.id, this.phone, this.username, required this.name, this.avatarUrl, this.statusText, this.lastSeenAt});
 
   final String id;
-  final String phone;
+  final String? phone;
+  final String? username;
   final String name;
   final String? avatarUrl;
   final String? statusText;
@@ -52,7 +64,8 @@ class Profile {
 
   factory Profile.fromMap(Map<String, dynamic> m) => Profile(
         id: m['id'] as String,
-        phone: m['phone_e164'] as String,
+        phone: m['phone_e164'] as String?,
+        username: m['username'] as String?,
         name: (m['display_name'] as String?) ?? '',
         avatarUrl: m['avatar_url'] as String?,
         statusText: m['status_text'] as String?,
@@ -97,6 +110,7 @@ class ChatMessage {
     this.replyToId,
     this.forwardedFrom,
     this.deletedForAll = false,
+    this.locked = false,
     this.readBy = const {},
     this.reactions = const {},
   });
@@ -114,6 +128,9 @@ class ChatMessage {
   final int? replyToId;
   final String? forwardedFrom;
   final bool deletedForAll;
+
+  /// True when the content is sealed and this device has no key for it yet.
+  final bool locked;
   final Set<String> readBy;
   final Map<String, Set<String>> reactions; // emoji -> user ids
 
@@ -133,6 +150,7 @@ class ChatMessage {
         replyToId: m['reply_to_id'] as int?,
         forwardedFrom: m['forwarded_from'] as String?,
         deletedForAll: (m['deleted_for_all'] as bool?) ?? false,
+        locked: m['_e2e'] == 'locked',
       );
 }
 
@@ -173,36 +191,123 @@ class Chat {
 }
 
 class LammaApi {
-  LammaApi(this._db);
+  LammaApi(this._db, {KeyStore? keyStore}) : _keyStore = keyStore ?? SecureKeyStore();
 
   final SupabaseClient _db;
+  final KeyStore _keyStore;
+
+  /// Keys and sealing for chat content. The server only ever sees ciphertext.
+  late final E2eeSession e2ee = E2eeSession(_db, _keyStore);
 
   String? get userId => _db.auth.currentUser?.id;
 
   // ---------- accounts ----------
 
-  Future<void> signUp({required String phone, required String name, required String password}) async {
-    final e164 = normalisePhone(phone);
-    final res = await _db.auth.signUp(email: emailForPhone(e164), password: password);
-    final id = res.user?.id;
-    if (id == null) throw Exception('signup_failed');
-    await _db.from('profiles').upsert({
-      'id': id,
-      'phone_e164': e164,
-      'display_name': name.trim(),
-    });
+  /// Returns true when the project signed the user in straight away (email
+  /// confirmation off). With confirmation on it returns false: the user has to
+  /// open the link in the mail first.
+  Future<bool> signUp({required String email, required String name, required String password}) async {
+    final res = await _db.auth.signUp(
+      email: email.trim().toLowerCase(),
+      password: password,
+      data: {'name': name.trim()},
+      emailRedirectTo: kIsWeb ? Uri.base.origin : null,
+    );
+    if (res.user == null) throw Exception('signup_failed');
+    return res.session != null;
   }
 
-  Future<void> signIn({required String phone, required String password}) async {
+  // ---- passwordless sign-up: page 1 = email code, page 2 = complete the account ----
+
+  Map<String, dynamic> get meta => Map<String, dynamic>.from(_db.auth.currentUser?.userMetadata ?? const {});
+  String get authEmail => _db.auth.currentUser?.email ?? '';
+  bool get hasPlaceholderEmail => authEmail.endsWith('@phone.lamma.app');
+
+  /// Page 1: mails a 6 digit code to the address. The phone is typed, not
+  /// verified; it travels in the user metadata and the sign-up trigger saves it.
+  Future<void> sendSignupCode({required String email, required String phone}) async {
+    await _db.auth.signInWithOtp(
+      email: email.trim().toLowerCase(),
+      shouldCreateUser: true,
+      data: {'phone': normalisePhone(phone)},
+    );
+  }
+
+  /// Signs in with the code from the mail. Nothing arrives for a wrong address.
+  Future<void> verifyEmailCode(String email, String code) async {
+    await _db.auth.verifyOTP(email: email.trim().toLowerCase(), token: code.trim(), type: OtpType.email);
+  }
+
+  /// Mails a code to an existing account (confirms an unconfirmed address).
+  Future<void> sendConfirmCode(String email) async {
+    await _db.auth.signInWithOtp(email: email.trim().toLowerCase(), shouldCreateUser: false);
+  }
+
+  /// Page 2. Returns false when the username is taken (nothing else changes).
+  Future<bool> completeAccount({required String name, required String username, required String password}) async {
+    final clean = username.trim().toLowerCase();
+    if (await findByUsername(clean) != null) return false;
+    await _db.auth.updateUser(UserAttributes(password: password, data: {'pw_set': true, 'email_ok': true, 'name': name.trim()}));
+    await updateProfile(name: name.trim());
+    return setUsername(clean);
+  }
+
+  /// Old phone accounts: attach a real email. A code goes to the new address.
+  Future<void> startAddEmail(String email) async {
+    await _db.auth.updateUser(UserAttributes(email: email.trim().toLowerCase()));
+  }
+
+  Future<void> confirmAddEmail(String email, String code) async {
+    await _db.auth.verifyOTP(email: email.trim().toLowerCase(), token: code.trim(), type: OtpType.emailChange);
+    await _db.auth.updateUser(UserAttributes(data: {'email_ok': true}));
+  }
+
+  Future<void> markEmailOk() async {
+    await _db.auth.updateUser(UserAttributes(data: {'email_ok': true}));
+  }
+
+  /// Creates the profile row only when the sign-up trigger has not already.
+  Future<void> createProfileIfMissing(String name) async {
+    final id = userId;
+    if (id == null) return;
+    await _db.from('profiles').upsert({'id': id, 'display_name': name.trim()}, ignoreDuplicates: true);
+  }
+
+  /// Accounts made before email sign-up: the phone number maps to a placeholder email.
+  Future<void> signInPhone({required String phone, required String password}) async {
     await _db.auth.signInWithPassword(email: emailForPhone(normalisePhone(phone)), password: password);
   }
 
-  Future<void> signOut() => _db.auth.signOut();
+  /// Old phone+password sign-up, kept for the live build while the email-code
+  /// sign-up waits for a mail sender. The phone maps to a placeholder address.
+  Future<void> signUpLegacy({required String phone, required String name, required String password}) async {
+    final e164 = normalisePhone(phone);
+    final res = await _db.auth.signUp(email: emailForPhone(e164), password: password, data: {'phone': e164, 'name': name.trim()});
+    final id = res.user?.id;
+    if (id == null) throw Exception('signup_failed');
+    await _db.from('profiles').upsert({'id': id, 'display_name': name.trim()}, ignoreDuplicates: false);
+  }
+
+  Future<void> signIn({required String email, required String password}) async {
+    await _db.auth.signInWithPassword(email: email.trim().toLowerCase(), password: password);
+  }
+
+  Future<void> signOut() async {
+    await closeLocalCopy();
+    final uid = userId;
+    if (uid != null) {
+      try {
+        await _keyStore.delete('lamma_e2e_identity_$uid');
+      } catch (_) {}
+    }
+    e2ee.clear();
+    await _db.auth.signOut();
+  }
 
   Future<Profile?> myProfile() async {
     final id = userId;
     if (id == null) return null;
-    final row = await _db.from('profiles').select().eq('id', id).maybeSingle();
+    final row = await _db.from('profiles').select(profileCols).eq('id', id).maybeSingle();
     return row == null ? null : Profile.fromMap(row);
   }
 
@@ -224,35 +329,150 @@ class LammaApi {
   }
 
   /// Anyone registered can be found by number, because this is for a class.
-  Future<Profile?> findByPhone(String phone) async {
-    final row = await _db.from('profiles').select().eq('phone_e164', normalisePhone(phone)).maybeSingle();
-    return row == null ? null : Profile.fromMap(row);
+  /// Exact username match only; no browsing, no email or phone search.
+  Future<Profile?> findByUsername(String raw) async {
+    final name = raw.trim().toLowerCase().replaceFirst('@', '');
+    if (!usernamePattern.hasMatch(name)) return null;
+    final rows = await _db.rpc('find_by_username', params: {'name': name}) as List;
+    return rows.isEmpty ? null : Profile.fromMap(Map<String, dynamic>.from(rows.first as Map));
+  }
+
+  /// Returns false when the name is taken.
+  Future<bool> setUsername(String raw) async {
+    final id = userId;
+    if (id == null) return false;
+    final name = raw.trim().toLowerCase();
+    try {
+      await _db.from('profiles').update({'username': name}).eq('id', id);
+      return true;
+    } on PostgrestException catch (e) {
+      if (e.code == '23505') return false;
+      rethrow;
+    }
   }
 
   Future<Profile> profileById(String id) async {
-    final row = await _db.from('profiles').select().eq('id', id).single();
+    final row = await _db.from('profiles').select(profileCols).eq('id', id).single();
     return Profile.fromMap(row);
   }
 
   // ---------- conversations ----------
 
+  // ---------- private copy on the phone (app only, never on the web) ----------
+
+  LocalCopy? _copy;
+  String? _copyFor;
+  Future<LocalCopy?>? _opening;
+  String? _openingFor;
+
+  /// One open at a time: concurrent callers share the same pending open, so two
+  /// handles never exist for one file.
+  Future<LocalCopy?> _localCopy() {
+    final me = userId;
+    if (kIsWeb || me == null) return Future.value(null);
+    if (_copy != null && _copyFor == me) return Future.value(_copy);
+    if (_opening != null && _openingFor == me) return _opening!;
+    _openingFor = me;
+    final f = _doOpen(me);
+    if (_openingFor == me) _opening = f;
+    return f;
+  }
+
+  Future<LocalCopy?> _doOpen(String me) async {
+    try {
+      await _copy?.close();
+      _copy = null;
+      _copy = await LocalCopy.open(
+        userId: me,
+        factory: dbimpl.factory,
+        path: await dbimpl.dbPath(LocalCopy.fileNameFor(me)),
+        keys: SecureKeyStore(),
+      );
+      _copyFor = me;
+    } catch (_) {
+      _copy = null;
+    } finally {
+      // Only clear the marker if it is still ours; another account may have
+      // started its own open while this one was running.
+      if (_openingFor == me) {
+        _opening = null;
+        _openingFor = null;
+      }
+    }
+    return _copy;
+  }
+
+  /// Closes the open copy (sign out or account switch). The file stays, locked.
+  Future<void> closeLocalCopy() async {
+    try {
+      await _opening;
+      await _copy?.close();
+    } catch (_) {}
+    _copy = null;
+    _copyFor = null;
+  }
+
+  /// Deletes this account's copy and its key from the phone.
+  Future<void> eraseLocalCopy() async {
+    final c = await _localCopy();
+    if (c != null) await c.erase();
+    _copy = null;
+    _copyFor = null;
+  }
+
+  Future<String?> exportLocalCopy() async => (await _localCopy())?.exportJson();
+
+  Future<int> localMessageCount() async => (await _localCopy())?.messageCount() ?? 0;
+
   Future<List<Chat>> loadChats() async {
     final me = userId;
-    if (me == null) return const [];
-    final memberRows = await _db.from('conversation_members').select().eq('user_id', me);
-    if (memberRows.isEmpty) return const [];
-    final ids = memberRows.map((r) => r['conversation_id'] as String).toList();
-
-    final both = await Future.wait([
-      _db.from('conversations').select().inFilter('id', ids),
-      _db.from('conversation_members').select().inFilter('conversation_id', ids),
-    ]);
-    final convRows = both[0];
-    final allMembers = both[1];
-    final profileIds = allMembers.map((r) => r['user_id'] as String).toSet().toList();
-    final profiles = profileIds.isEmpty
-        ? <Map<String, dynamic>>[]
-        : await _db.from('profiles').select().inFilter('id', profileIds);
+    if (me == null) return <Chat>[];
+    List<Map<String, dynamic>> convRows, allMembers, profiles;
+    try {
+      final memberRows = await _db.from('conversation_members').select().eq('user_id', me);
+      if (memberRows.isEmpty) {
+        try {
+          await (await _localCopy())?.saveChats([]);
+        } catch (_) {}
+        return <Chat>[];
+      }
+      final ids = memberRows.map((r) => r['conversation_id'] as String).toList();
+      final both = await Future.wait([
+        _db.from('conversations').select().inFilter('id', ids),
+        _db.from('conversation_members').select().inFilter('conversation_id', ids),
+      ]);
+      convRows = both[0];
+      allMembers = both[1];
+      final profileIds = allMembers.map((r) => r['user_id'] as String).toSet().toList();
+      profiles = profileIds.isEmpty
+          ? <Map<String, dynamic>>[]
+          : await _db.from('profiles').select(profileCols).inFilter('id', profileIds);
+      try {
+        final snaps = [
+          for (final c in convRows)
+            {
+              'conv': c,
+              'members': allMembers.where((m) => m['conversation_id'] == c['id']).toList(),
+              'profiles': profiles,
+            }
+        ];
+        await (await _localCopy())?.saveChats(snaps);
+      } catch (_) {}
+    } catch (e) {
+      // Offline or server down: show the private copy when there is one.
+      final c = await _localCopy();
+      final snaps = c == null ? <Map<String, dynamic>>[] : await c.loadChats();
+      if (snaps.isEmpty) rethrow;
+      convRows = [for (final s in snaps) Map<String, dynamic>.from(s['conv'] as Map)];
+      allMembers = [for (final s in snaps) for (final m in s['members'] as List) Map<String, dynamic>.from(m as Map)];
+      final seen = <String, Map<String, dynamic>>{};
+      for (final s in snaps) {
+        for (final pr in s['profiles'] as List) {
+          seen[(pr as Map)['id'] as String] = Map<String, dynamic>.from(pr);
+        }
+      }
+      profiles = seen.values.toList();
+    }
     final byId = {for (final p in profiles) p['id'] as String: Profile.fromMap(p)};
 
     final chats = <Chat>[];
@@ -278,12 +498,20 @@ class LammaApi {
   /// Last message and unread count for one chat. Called for the visible list.
   Future<void> hydrateChat(Chat chat, String myId) async {
     final lastRead = chat.mine?.lastRead ?? 0;
-    final results = await Future.wait([
-      _db.from('messages').select().eq('conversation_id', chat.id).order('id', ascending: false).limit(1),
-      _db.from('messages').select('id').eq('conversation_id', chat.id).gt('id', lastRead).neq('sender_id', myId),
-    ]);
-    if (results[0].isNotEmpty) chat.last = ChatMessage.fromMap(results[0].first);
-    chat.unread = results[1].length;
+    try {
+      final results = await Future.wait([
+        _db.from('messages').select().eq('conversation_id', chat.id).order('id', ascending: false).limit(1),
+        _db.from('messages').select('id').eq('conversation_id', chat.id).gt('id', lastRead).neq('sender_id', myId),
+      ]);
+      if (results[0].isNotEmpty) chat.last = ChatMessage.fromMap(await e2ee.openRow(Map<String, dynamic>.from(results[0].first)));
+      chat.unread = results[1].length;
+    } catch (_) {
+      final c = await _localCopy();
+      final local = c == null ? <Map<String, dynamic>>[] : await c.loadMessages(chat.id, limit: 1);
+      if (local.isEmpty) rethrow;
+      chat.last = ChatMessage.fromMap(local.last);
+      chat.unread = 0;
+    }
   }
 
   /// Last-read message id for every member of one conversation.
@@ -310,6 +538,7 @@ class LammaApi {
       {'conversation_id': id, 'user_id': me, 'role': 'admin'},
       {'conversation_id': id, 'user_id': other.id, 'role': 'member'},
     ]);
+    await _prepareKeys(id);
     return id;
   }
 
@@ -321,6 +550,7 @@ class LammaApi {
       {'conversation_id': id, 'user_id': me, 'role': 'admin'},
       for (final m in memberIds) {'conversation_id': id, 'user_id': m, 'role': 'member'},
     ]);
+    await _prepareKeys(id);
     return id;
   }
 
@@ -356,32 +586,52 @@ class LammaApi {
 
   Future<void> removeMember(String conversationId, String memberId) async {
     await _db.from('conversation_members').delete().eq('conversation_id', conversationId).eq('user_id', memberId);
+    // The removed person must not read what comes next: make a new chat key.
+    if (memberId != userId) await _prepareKeys(conversationId, force: true);
+  }
+
+  /// Best effort: the key is also made on the first send or the next open.
+  Future<void> _prepareKeys(String conversationId, {bool force = false}) async {
+    try {
+      if (e2ee.ready) await e2ee.ensureKeys(conversationId, force: force);
+    } catch (_) {}
   }
 
   // ---------- messages ----------
 
   Future<List<ChatMessage>> messages(String conversationId, {int limit = 60}) async {
-    final rows = await _db
-        .from('messages')
-        .select()
-        .eq('conversation_id', conversationId)
-        .order('id', ascending: false)
-        .limit(limit);
-    return rows.map(ChatMessage.fromMap).toList().reversed.toList();
+    try {
+      final rows = await _db
+          .from('messages')
+          .select()
+          .eq('conversation_id', conversationId)
+          .order('id', ascending: false)
+          .limit(limit);
+      final opened = await e2ee.openRows(rows.map((r) => Map<String, dynamic>.from(r)).toList());
+      try {
+        // The phone's own copy is sealed by this device's key, so it keeps the
+        // opened text; rows that could not be opened yet are not saved.
+        await (await _localCopy())?.saveMessages(conversationId, opened.where((r) => r['_e2e'] != 'locked').toList());
+      } catch (_) {}
+      return opened.map(ChatMessage.fromMap).toList().reversed.toList();
+    } catch (e) {
+      final c = await _localCopy();
+      final local = c == null ? <Map<String, dynamic>>[] : await c.loadMessages(conversationId, limit: limit);
+      if (local.isEmpty) rethrow;
+      return local.map(ChatMessage.fromMap).toList();
+    }
   }
 
   // ---------- games ----------
 
-  /// Starts a game row. The whole game state lives in one jsonb column so both
-  /// players read the same object and realtime keeps them in step.
-  Future<Map<String, dynamic>> createGame(String conversationId, String kind, Map<String, dynamic> state) async {
-    final row = await _db.from('games').insert({
-      'conversation_id': conversationId,
-      'kind': kind,
-      'state': state,
-      'created_by': userId,
-    }).select().single();
-    return Map<String, dynamic>.from(row);
+  /// Starts a game on the server. The server builds the opening state, picks
+  /// the content and keeps the answer; the players only ever send moves.
+  Future<Map<String, dynamic>> createGame(String conversationId, String kind, {List<String>? players}) async {
+    final params = <String, dynamic>{'p_conversation': conversationId, 'p_kind': kind};
+    if (players != null) params['p_players'] = players;
+    final res = await _db.rpc('game_start', params: params);
+    final row = res is List ? res.first : res;
+    return Map<String, dynamic>.from(row as Map);
   }
 
   /// One-shot read of a game row. The realtime stream takes a moment to send
@@ -398,18 +648,11 @@ class LammaApi {
       .eq('id', gameId)
       .map((rows) => rows.isEmpty ? null : Map<String, dynamic>.from(rows.first));
 
-  Future<void> saveGame(String gameId, Map<String, dynamic> state, {String? turnUser, bool clearTurn = false, String? status}) async {
-    final patch = <String, dynamic>{
-      'state': state,
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    };
-    if (clearTurn) {
-      patch['turn_user'] = null;
-    } else if (turnUser != null) {
-      patch['turn_user'] = turnUser;
-    }
-    if (status != null) patch['status'] = status;
-    await _db.from('games').update(patch).eq('id', gameId);
+  /// Sends one move. The server checks whose turn it is, applies the rules and
+  /// returns the new state; nothing the client sends is trusted as state.
+  Future<Map<String, dynamic>> gameMove(String gameId, Map<String, dynamic> action) async {
+    final res = await _db.rpc('game_move', params: {'p_game': gameId, 'p_action': action});
+    return Map<String, dynamic>.from(res as Map);
   }
 
   Future<void> addGameMove(String gameId, Map<String, dynamic> payload) async {
@@ -424,10 +667,6 @@ class LammaApi {
     return Map<String, dynamic>.from((rows.first['payload'] as Map?) ?? const {});
   }
 
-  Future<void> setGameSecret(String gameId, Map<String, dynamic> payload) async {
-    await _db.from('game_secrets').upsert({'game_id': gameId, 'owner': userId, 'payload': payload});
-  }
-
   /// A guess is checked on the server, because the answer never reaches the
   /// guesser's phone. Returns the new game state.
   Future<Map<String, dynamic>> gameGuess(String gameId, Object choice) async {
@@ -437,15 +676,16 @@ class LammaApi {
 
   /// Realtime feed for one conversation: any insert, update or delete.
   Stream<List<Map<String, dynamic>>> watchMessages(String conversationId) {
-    return _db.from('messages').stream(primaryKey: ['id']).eq('conversation_id', conversationId).order('id');
+    return _db.from('messages').stream(primaryKey: ['id']).eq('conversation_id', conversationId).order('id').asyncMap((rows) => e2ee.openRows(rows));
   }
 
   Future<ChatMessage> sendText(String conversationId, String body, {int? replyTo, String? forwardedFrom}) async {
+    final sealed = await e2ee.encryptText(conversationId, userId!, body);
     final row = await _db.from('messages').insert({
       'conversation_id': conversationId,
       'sender_id': userId,
       'kind': 'text',
-      'body': body,
+      'body': sealed,
       'reply_to_id': replyTo,
       'forwarded_from': forwardedFrom,
     }).select().single();
@@ -463,11 +703,12 @@ class LammaApi {
   }
 
   Future<ChatMessage> sendSticker(String conversationId, String code, {String? forwardedFrom}) async {
+    final sealed = await e2ee.encryptText(conversationId, userId!, code);
     final row = await _db.from('messages').insert({
       'conversation_id': conversationId,
       'sender_id': userId,
       'kind': 'sticker',
-      'body': code,
+      'body': sealed,
       'forwarded_from': forwardedFrom,
     }).select().single();
     return ChatMessage.fromMap(row);
@@ -483,12 +724,13 @@ class LammaApi {
     int? durationMs,
     String? forwardedFrom,
   }) async {
+    final sealedBody = body.isEmpty ? '' : await e2ee.encryptText(conversationId, userId!, body);
     final row = await _db.from('messages').insert({
       'forwarded_from': forwardedFrom,
       'conversation_id': conversationId,
       'sender_id': userId,
       'kind': kind,
-      'body': body,
+      'body': sealedBody,
       'media_path': path,
       'media_mime': mime,
       'media_bytes': bytes,
@@ -498,8 +740,16 @@ class LammaApi {
   }
 
   Future<String> uploadMedia(String conversationId, Uint8List bytes, String extension, String mime) async {
-    final path = '$conversationId/${DateTime.now().microsecondsSinceEpoch}.$extension';
-    await _db.storage.from('media').uploadBinary(path, bytes, fileOptions: FileOptions(contentType: mime));
+    // Profile pictures are shown to everyone and stay readable. Chat files are
+    // sealed on the device first: the stored file is random-looking bytes.
+    if (conversationId == 'avatars') {
+      final path = '$conversationId/${DateTime.now().microsecondsSinceEpoch}.$extension';
+      await _db.storage.from('media').uploadBinary(path, bytes, fileOptions: FileOptions(contentType: mime));
+      return path;
+    }
+    final sealed = await e2ee.encryptFile(conversationId, userId!, bytes);
+    final path = '$conversationId/${DateTime.now().microsecondsSinceEpoch}.enc';
+    await _db.storage.from('media').uploadBinary(path, sealed, fileOptions: const FileOptions(contentType: 'application/octet-stream'));
     return path;
   }
 
@@ -509,12 +759,75 @@ class LammaApi {
   /// the copy gets a path inside the receiving conversation.
   Future<Uint8List> downloadMedia(String path) => _db.storage.from('media').download(path);
 
+  final Map<String, Future<Uint8List>> _opened = {};
+
+  /// A chat file, downloaded and opened on this device. Kept in memory for the
+  /// session so scrolling does not fetch it again.
+  Future<Uint8List> openMedia(ChatMessage m) {
+    final path = m.mediaPath;
+    if (path == null) return Future.error(StateError('no file'));
+    return _opened.putIfAbsent(path, () async {
+      try {
+        return await e2ee.decryptFile(m.conversationId, m.senderId, await downloadMedia(path));
+      } catch (_) {
+        _opened.remove(path);
+        rethrow;
+      }
+    });
+  }
+
   /// Removes a stored file. Only the uploader can do this; failures are ignored
   /// because the message row is already gone for everyone.
   Future<void> deleteMedia(String path) async {
     try {
       await _db.storage.from('media').remove([path]);
     } catch (_) {}
+  }
+
+  /// Moves this person's own plain messages (written before encryption) into
+  /// the chat keys: the text is sealed, and each stored file is replaced by a
+  /// sealed copy. Only the sender can do this, so each person's app does its
+  /// own. Returns how many messages were moved.
+  Future<int> migratePlainMessages() async {
+    if (!e2ee.ready) return 0;
+    final me = userId!;
+    final byId = <int, Map<String, dynamic>>{};
+    final texts = await _db.from('messages').select().eq('sender_id', me).eq('deleted_for_all', false).inFilter('kind', sealedKinds.toList()).neq('body', '').not('body', 'like', 'e2e1:%');
+    for (final r in texts) {
+      byId[r['id'] as int] = Map<String, dynamic>.from(r);
+    }
+    final files = await _db.from('messages').select().eq('sender_id', me).eq('deleted_for_all', false).not('media_path', 'is', null).not('media_path', 'like', '%.enc');
+    for (final r in files) {
+      byId[r['id'] as int] = Map<String, dynamic>.from(r);
+    }
+    var moved = 0;
+    for (final row in byId.values) {
+      try {
+        final conv = row['conversation_id'] as String;
+        if (await e2ee.ensureKeys(conv) == 0) continue;
+        final patch = <String, dynamic>{};
+        final body = (row['body'] as String?) ?? '';
+        if (body.isNotEmpty && !body.startsWith(envelopePrefix)) {
+          patch['body'] = await e2ee.encryptText(conv, me, body);
+        }
+        final oldPath = row['media_path'] as String?;
+        String? newPath;
+        if (oldPath != null && !oldPath.endsWith('.enc')) {
+          final data = await downloadMedia(oldPath);
+          final plain = await e2ee.decryptFile(conv, me, data);
+          newPath = await uploadMedia(conv, plain, 'bin', (row['media_mime'] as String?) ?? 'application/octet-stream');
+          patch['media_path'] = newPath;
+        }
+        if (patch.isEmpty) continue;
+        await _db.from('messages').update(patch).eq('id', row['id'] as int);
+        if (oldPath != null && newPath != null) {
+          final stillUsed = await _db.from('messages').select('id').eq('media_path', oldPath).limit(1);
+          if (stillUsed.isEmpty) await deleteMedia(oldPath);
+        }
+        moved++;
+      } catch (_) {}
+    }
+    return moved;
   }
 
   Future<void> markRead(String conversationId, int messageId) async {
@@ -544,7 +857,7 @@ class LammaApi {
   Future<void> deleteForEveryone(int messageId) async {
     final rows = await _db.from('messages').select('media_path').eq('id', messageId).limit(1);
     final path = rows.isEmpty ? null : rows.first['media_path'] as String?;
-    await _db.from('messages').update({'deleted_for_all': true, 'body': '', 'media_path': null}).eq('id', messageId);
+    await _db.from('messages').update({'deleted_for_all': true, 'body': '', 'media_path': null, 'media_mime': null, 'media_bytes': null}).eq('id', messageId);
     if (path != null && path.isNotEmpty) {
       final stillUsed = await _db.from('messages').select('id').eq('media_path', path).limit(1);
       if (stillUsed.isEmpty) await deleteMedia(path);

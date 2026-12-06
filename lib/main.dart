@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show utf8;
 import 'dart:io' show Directory;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -11,12 +12,16 @@ import 'package:file_picker/file_picker.dart';
 import 'package:record/record.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' show AuthState, AuthChangeEvent;
+import 'package:supabase_flutter/supabase_flutter.dart' show AuthState, AuthChangeEvent, AuthException;
 
 import 'api.dart';
+import 'legacy_auth.dart';
+import 'e2e_ui.dart';
 import 'game.dart';
 import 'i18n.dart';
 import 'theme.dart';
+import 'update_check.dart';
+import 'account_flow.dart';
 
 /// Lamma: a phone-first chat with games inside the conversation.
 /// Stage 1: accounts by phone number, direct chats and groups, sending and
@@ -43,9 +48,13 @@ class AppState extends ChangeNotifier {
   Strings get strings => Strings(arabic);
 
   Future<void> boot() async {
-    if (api.userId != null) {
-      me = await api.myProfile();
-      if (me != null) await api.touchLastSeen();
+    try {
+      if (api.userId != null) {
+        me = await api.myProfile();
+        if (me != null) await api.touchLastSeen();
+      }
+    } catch (_) {
+      me = null;
     }
     ready = true;
     notifyListeners();
@@ -148,8 +157,8 @@ class _LammaAppState extends State<LammaApp> {
             home: !state.ready
                 ? const Scaffold(body: Center(child: CircularProgressIndicator()))
                 : state.me == null
-                    ? const AuthScreen()
-                    : const HomeScreen(),
+                    ? (legacySignup ? const LegacyAuthScreen() : const AuthScreen())
+                    : gateFor(state),
           );
         },
       ),
@@ -167,47 +176,89 @@ class AuthScreen extends StatefulWidget {
 }
 
 class _AuthScreenState extends State<AuthScreen> {
-  final _phone = TextEditingController();
+  final _email = TextEditingController();
   final _name = TextEditingController();
   final _password = TextEditingController();
+  final _phone = TextEditingController();
+  final _code = TextEditingController();
+  bool _codeSent = false;
   bool _signUp = false;
+  bool _old = false;
   bool _busy = false;
   String? _error;
+  String? _notice;
 
   Future<void> _submit() async {
     final state = AppScope.of(context);
     final strings = state.strings;
-    if (_phone.text.trim().isEmpty || _password.text.length < 6) {
-      setState(() => _error = strings('shortPassword'));
+    if (_old ? _email.text.trim().length < 6 : (!_email.text.contains('@') || _email.text.trim().length < 5)) {
+      setState(() => _error = strings('badEmail'));
       return;
     }
-    if (_signUp && _name.text.trim().isEmpty) {
-      setState(() => _error = strings('missingName'));
+    if (_signUp && !_codeSent && _phone.text.replaceAll(RegExp(r'[^0-9]'), '').length < 8) {
+      setState(() => _error = strings('badPhone'));
+      return;
+    }
+    if (_signUp && _codeSent && _code.text.trim().length < 6) {
+      setState(() => _error = strings('badCode'));
+      return;
+    }
+    if (!_signUp && _password.text.isEmpty) {
+      setState(() => _error = strings('wrongCredentials'));
       return;
     }
     setState(() {
       _busy = true;
       _error = null;
+      _notice = null;
     });
     try {
       if (_signUp) {
-        await state.api.signUp(phone: _phone.text, name: _name.text, password: _password.text);
+        if (!_codeSent) {
+          // page 1: a code goes to the email; a wrong address receives nothing
+          await state.api.sendSignupCode(email: _email.text, phone: _phone.text);
+          if (mounted) {
+            setState(() {
+              _codeSent = true;
+              _notice = strings('codeSent', {'email': _email.text.trim()});
+            });
+          }
+          return;
+        }
+        await state.api.verifyEmailCode(_email.text, _code.text);
       } else {
-        await state.api.signIn(phone: _phone.text, password: _password.text);
+        if (_old) {
+          await state.api.signInPhone(phone: _email.text, password: _password.text);
+        } else {
+          await state.api.signIn(email: _email.text, password: _password.text);
+        }
       }
       await state.refreshProfile();
       if (state.me == null && state.api.userId != null) {
         // Signed in but the profile row is missing (for example a half finished
         // signup): create it now so the account is usable.
-        await state.api.updateProfile(name: _name.text.trim().isEmpty ? _phone.text : _name.text.trim());
+        await state.api.createProfileIfMissing(_name.text.trim().isEmpty ? _email.text.split('@').first : _name.text.trim());
         await state.refreshProfile();
       }
       FocusManager.instance.primaryFocus?.unfocus();
-      _phone.clear();
+      _email.clear();
       _name.clear();
       _password.clear();
+      _phone.clear();
+      _code.clear();
+      _codeSent = false;
     } catch (e) {
-      setState(() => _error = strings('wrongCredentials'));
+      final code = e is AuthException ? (e.code ?? '') : '';
+      final key = switch (code) {
+        'user_already_exists' || 'email_exists' => 'emailTaken',
+        'weak_password' => 'shortPassword',
+        'email_not_confirmed' => 'confirmFirst',
+        'over_email_send_rate_limit' || 'over_request_rate_limit' || 'over_sms_send_rate_limit' => 'tryLater',
+        'email_address_invalid' || 'validation_failed' => 'badEmail',
+        'otp_expired' => 'codeExpired',
+        _ => _signUp ? (_codeSent ? 'badCode' : 'tryLater') : 'wrongCredentials',
+      };
+      setState(() => _error = strings(key));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -254,27 +305,52 @@ class _AuthScreenState extends State<AuthScreen> {
                   Text(strings('tagline'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodyMedium),
                   const SizedBox(height: 26),
                   TextField(
-                    controller: _phone,
-                    keyboardType: TextInputType.phone,
+                    key: ValueKey(_old ? 'login-phone' : 'login-email'),
+                    controller: _email,
+                    enabled: !(_signUp && _codeSent),
+                    keyboardType: _old ? TextInputType.phone : TextInputType.emailAddress,
+                    autocorrect: false,
                     textInputAction: TextInputAction.next,
-                    inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]'))],
-                    decoration: InputDecoration(labelText: strings('phone'), hintText: strings('phoneHint')),
+                    inputFormatters: _old ? [FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]'))] : null,
+                    decoration: InputDecoration(labelText: strings(_old ? 'phone' : 'email'), hintText: _old ? strings('phoneHint') : 'name@example.com'),
                   ),
                   const SizedBox(height: 12),
                   if (_signUp) ...[
                     TextField(
-                      controller: _name,
-                      textInputAction: TextInputAction.next,
-                      decoration: InputDecoration(labelText: strings('name')),
+                      key: const ValueKey('signup-phone'),
+                      controller: _phone,
+                      enabled: !_codeSent,
+                      keyboardType: TextInputType.phone,
+                      textDirection: TextDirection.ltr,
+                      textInputAction: _codeSent ? TextInputAction.next : TextInputAction.done,
+                      inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]'))],
+                      onSubmitted: (_) => _codeSent ? null : _submit(),
+                      decoration: InputDecoration(labelText: strings('phone'), hintText: strings('phoneHint')),
                     ),
+                    if (_codeSent) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const ValueKey('signup-code'),
+                        controller: _code,
+                        autofocus: true,
+                        keyboardType: TextInputType.number,
+                        textDirection: TextDirection.ltr,
+                        inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(8)],
+                        onSubmitted: (_) => _submit(),
+                        decoration: InputDecoration(labelText: strings('codeLabel')),
+                      ),
+                    ],
+                  ] else
+                    TextField(
+                      controller: _password,
+                      obscureText: true,
+                      onSubmitted: (_) => _submit(),
+                      decoration: InputDecoration(labelText: strings('password')),
+                    ),
+                  if (_notice != null) ...[
                     const SizedBox(height: 12),
+                    Text(_notice!, style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w600)),
                   ],
-                  TextField(
-                    controller: _password,
-                    obscureText: true,
-                    onSubmitted: (_) => _submit(),
-                    decoration: InputDecoration(labelText: strings('password')),
-                  ),
                   if (_error != null) ...[
                     const SizedBox(height: 12),
                     Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
@@ -284,15 +360,132 @@ class _AuthScreenState extends State<AuthScreen> {
                     onPressed: _busy ? null : _submit,
                     child: _busy
                         ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                        : Text(strings(_signUp ? 'createAccount' : 'enter')),
+                        : Text(strings(_signUp ? (_codeSent ? 'confirmCode' : 'sendCode') : 'enter')),
                   ),
                   const SizedBox(height: 8),
                   TextButton(
-                    onPressed: () => setState(() => _signUp = !_signUp),
+                    onPressed: () => setState(() {
+                      _signUp = !_signUp;
+                      _old = false;
+                      _error = null;
+                      _notice = null;
+                      _codeSent = false;
+                      _code.clear();
+                    }),
                     child: Text(strings(_signUp ? 'haveAccount' : 'signUp')),
                   ),
+                  if (!_signUp)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _old = !_old;
+                        _email.clear();
+                        _error = null;
+                      }),
+                      child: Text(strings(_old ? 'emailAccount' : 'oldAccount')),
+                    ),
+                  if (kIsWeb)
+                    TextButton.icon(
+                      onPressed: () => launchUrl(Uri.parse(androidDownloadUrl), mode: LaunchMode.externalApplication),
+                      icon: const Icon(Icons.android),
+                      label: Text(strings('installApp')),
+                    ),
+                  if (kIsWeb)
+                    TextButton(
+                      onPressed: () => launchUrl(Uri.base.resolve('/about.html'), mode: LaunchMode.externalApplication),
+                      child: Text(strings('aboutLink')),
+                    ),
                   const SizedBox(height: 20),
                   Text(strings('aboutBody'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The Android app is hosted with the site, so the button downloads the APK itself.
+String get androidDownloadUrl => Uri.base.resolve('/Lamma.apk').toString();
+
+class UsernameScreen extends StatefulWidget {
+  const UsernameScreen({super.key});
+
+  @override
+  State<UsernameScreen> createState() => _UsernameScreenState();
+}
+
+class _UsernameScreenState extends State<UsernameScreen> {
+  final _name = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  Future<void> _save() async {
+    final state = AppScope.of(context);
+    final strings = state.strings;
+    final value = _name.text.trim().toLowerCase();
+    if (!usernamePattern.hasMatch(value)) {
+      setState(() => _error = strings('badUsername'));
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final ok = await state.api.setUsername(value);
+      if (!ok) {
+        if (mounted) setState(() => _error = strings('usernameTaken'));
+        return;
+      }
+      await state.refreshProfile();
+    } catch (_) {
+      if (mounted) setState(() => _error = strings('loadFailed'));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppScope.of(context);
+    final strings = state.strings;
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 430),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(strings('pickUsername'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 8),
+                  Text(strings('usernameRules'), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodyMedium),
+                  const SizedBox(height: 20),
+                  TextField(
+                    controller: _name,
+                    autofocus: true,
+                    autocorrect: false,
+                    textDirection: TextDirection.ltr,
+                    inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9_]')), LengthLimitingTextInputFormatter(20)],
+                    onSubmitted: (_) => _save(),
+                    decoration: const InputDecoration(prefixText: '@'),
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                  ],
+                  const SizedBox(height: 18),
+                  FilledButton(
+                    onPressed: _busy ? null : _save,
+                    child: _busy
+                        ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                        : Text(strings('ok')),
+                  ),
+                  TextButton(onPressed: () => state.signOut(), child: Text(strings('signOut'))),
                 ],
               ),
             ),
@@ -315,6 +508,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   List<Chat> _chats = const [];
   bool _loading = true;
+  bool _loadFailed = false;
   bool _autoOpened = false;
   bool _showArchived = false;
   Timer? _refresh;
@@ -324,6 +518,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _load();
+    _askForUpdate();
+    _e2eeGate();
     _refresh = Timer.periodic(const Duration(seconds: 15), (_) => _load());
     var firstEvent = true;
     final me = AppScope.of(context).api.userId;
@@ -354,11 +550,49 @@ class _HomeScreenState extends State<HomeScreen> {
 
   bool _loadingNow = false;
 
+  /// Asks for the passphrase when needed, then moves this person's own old
+  /// plain messages into the chat keys.
+  Future<void> _e2eeGate() async {
+    try {
+      final state = AppScope.of(context);
+      await runE2eeGate(context, state.api, state.strings);
+      if (!mounted || !state.api.e2ee.ready) return;
+      final moved = await state.api.migratePlainMessages();
+      if (moved > 0 && mounted) _load();
+    } catch (_) {}
+  }
+
+  Future<void> _askForUpdate() async {
+    final info = await checkForUpdate();
+    if (info == null || !mounted) return;
+    final strings = AppScope.of(context).strings;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(strings('updateTitle')),
+        content: Text(strings('updateBody')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(strings('later'))),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(strings('updateNow'))),
+        ],
+      ),
+    );
+    if (go == true) await launchUrl(Uri.parse(info.url), mode: LaunchMode.externalApplication);
+  }
+
   Future<void> _load() async {
     if (_loadingNow) return;
     _loadingNow = true;
     try {
       await _loadOnce();
+      if (mounted && _loadFailed) setState(() => _loadFailed = false);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadFailed = true;
+        });
+      }
     } finally {
       _loadingNow = false;
     }
@@ -367,8 +601,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadOnce() async {
     final state = AppScope.of(context);
     final me = state.api.userId;
-    if (me == null) return;
-    final chats = await state.api.loadChats();
+    if (me == null) {
+      await state.signOut();
+      return;
+    }
+    final chats = List<Chat>.of(await state.api.loadChats());
     await Future.wait(chats.map((c) => state.api.hydrateChat(c, me)));
     chats.sort((a, b) {
       final pin = (b.mine?.pinned ?? false ? 1 : 0) - (a.mine?.pinned ?? false ? 1 : 0);
@@ -413,8 +650,8 @@ class _HomeScreenState extends State<HomeScreen> {
         content: TextField(
           controller: controller,
           autofocus: true,
-          keyboardType: TextInputType.phone,
-          decoration: InputDecoration(hintText: strings('phoneHint')),
+          autocorrect: false,
+          decoration: InputDecoration(hintText: strings('usernameHint')),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: Text(strings('cancel'))),
@@ -423,10 +660,10 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     if (phone == null || phone.isEmpty) return;
-    final profile = await state.api.findByPhone(phone);
+    final profile = await state.api.findByUsername(phone);
     if (!mounted) return;
     if (profile == null) {
-      final link = 'https://ahmedsakr94.pythonanywhere.com/lamma';
+      final link = 'https://lamma-chat-3ny.pages.dev';
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
@@ -466,8 +703,8 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 12),
             TextField(
               controller: numbers,
-              keyboardType: TextInputType.phone,
-              decoration: InputDecoration(labelText: strings('members'), hintText: strings('phoneHint')),
+              autocorrect: false,
+              decoration: InputDecoration(labelText: strings('members'), hintText: strings('usernamesHint')),
             ),
           ],
         ),
@@ -483,9 +720,9 @@ class _HomeScreenState extends State<HomeScreen> {
     for (final raw in numbers.text.split(RegExp(r'[,،\n ]'))) {
       final value = raw.trim();
       if (value.isEmpty) continue;
-      final profile = await state.api.findByPhone(value);
+      final profile = await state.api.findByUsername(value);
       if (profile == null) {
-        unknown.add(normalisePhone(value));
+        unknown.add(value.toLowerCase());
       } else if (profile.id != state.api.userId) {
         ids.add(profile.id);
       }
@@ -561,6 +798,17 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
+          : _loadFailed && _chats.isEmpty
+          ? Center(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(strings('loadFailed')),
+                const SizedBox(height: 12),
+                FilledButton(onPressed: () {
+                  setState(() => _loading = true);
+                  _load();
+                }, child: Text(strings('retry'))),
+              ]),
+            )
           : RefreshIndicator(
               onRefresh: _load,
               child: visible.isEmpty
@@ -626,6 +874,7 @@ class _HomeScreenState extends State<HomeScreen> {
 /// list and the reply preview both use this, so a media or game message can
 /// never fall back to its raw English kind.
 String messageSnippet(ChatMessage m, Strings strings) {
+  if (m.locked) return strings('cannotOpen');
   if (m.deletedForAll) return strings('messageDeleted');
   switch (m.kind) {
     case 'image':
@@ -851,10 +1100,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  final Map<String, Future<String>> _urls = {};
   static const int maxUploadBytes = 25 * 1024 * 1024;
-
-  Future<String> _urlFor(String path) => _urls.putIfAbsent(path, () => AppScope.of(context).api.signedMediaUrl(path));
 
   Future<void> _attach() async {
     final strings = AppScope.of(context).strings;
@@ -885,10 +1131,22 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget _mediaView(ChatMessage m, Color fg) {
     final path = m.mediaPath;
     if (path == null) return const SizedBox.shrink();
+    final strings = AppScope.of(context).strings;
+    final api = AppScope.of(context).api;
+    if (m.locked) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.lock_outline, color: fg, size: 20),
+          const SizedBox(width: 6),
+          Flexible(child: Text(strings('cannotOpen'), style: TextStyle(color: fg, fontStyle: FontStyle.italic))),
+        ]),
+      );
+    }
     if (m.kind == 'voice') {
-      return FutureBuilder<String>(
-        future: _urlFor(path),
-        builder: (context, snap) => VoiceBubble(url: snap.data, durationMs: m.durationMs ?? 0, color: fg),
+      return FutureBuilder<Uint8List>(
+        future: api.openMedia(m),
+        builder: (context, snap) => VoiceBubble(bytes: snap.data, mime: m.mediaMime ?? 'audio/mp4', durationMs: m.durationMs ?? 0, color: fg),
       );
     }
     final sizeText = m.mediaBytes == null ? '' : formatBytes(m.mediaBytes!);
@@ -897,10 +1155,10 @@ class _ChatScreenState extends State<ChatScreen> {
         padding: const EdgeInsets.only(bottom: 6),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(10),
-          child: FutureBuilder<String>(
-            future: _urlFor(path),
+          child: FutureBuilder<Uint8List>(
+            future: api.openMedia(m),
             builder: (context, snap) => snap.hasData
-                ? Image.network(snap.data!, width: 260, fit: BoxFit.cover, frameBuilder: (context, child, frame, sync) {
+                ? Image.memory(snap.data!, width: 260, fit: BoxFit.cover, frameBuilder: (context, child, frame, sync) {
                     if (frame != null) {
                       WidgetsBinding.instance.addPostFrameCallback((_) {
                         if (_scroll.hasClients && _scroll.position.maxScrollExtent - _scroll.position.pixels < 600) {
@@ -917,8 +1175,12 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     return InkWell(
       onTap: () async {
-        final url = await _urlFor(path);
-        await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+        try {
+          final bytes = await api.openMedia(m);
+          await FilePicker.saveFile(fileName: m.body.isEmpty ? 'lamma-file' : m.body, bytes: bytes, mimeType: m.mediaMime ?? 'application/octet-stream');
+        } catch (_) {
+          _snack(strings('e2eFail'));
+        }
       },
       child: Container(
         margin: const EdgeInsets.only(bottom: 6),
@@ -1060,7 +1322,7 @@ class _ChatScreenState extends State<ChatScreen> {
         // Copy the file into the receiving chat: each message owns its own
         // stored file, so deleting the original for everyone does not take the
         // forwarded copy with it, and the copy stays readable by that chat only.
-        final bytes = await api.downloadMedia(m.mediaPath!);
+        final bytes = await api.openMedia(m);
         final dot = m.mediaPath!.lastIndexOf('.');
         final ext = dot >= 0 ? m.mediaPath!.substring(dot + 1) : 'bin';
         final mime = m.mediaMime ?? 'application/octet-stream';
@@ -1086,6 +1348,13 @@ class _ChatScreenState extends State<ChatScreen> {
         if (!mounted) return;
         final api = AppScope.of(context).api;
         await api.touchLastSeen();
+        if (api.e2ee.ready) {
+          await api.e2ee.ensureKeys(widget.conversationId);
+          if (_messages.any((m) => m.locked)) {
+            api.e2ee.refreshKeys();
+            await _load();
+          }
+        }
         final typing = await api.typingUsers(widget.conversationId);
         final reads = await api.memberReads(widget.conversationId);
         final fresh = <String, Profile>{};
@@ -1250,6 +1519,11 @@ class _ChatScreenState extends State<ChatScreen> {
       case 'archive':
         await state.api.setMemberFlags(widget.conversationId, archived: true);
         if (mounted) Navigator.of(context).pop();
+      case 'safety':
+        await showSafetyCodes(context, state.api, strings, {
+          for (final e in _people.entries)
+            if (e.key != _me) e.key: e.value.name,
+        });
       case 'members':
         await _openMembers();
       case 'close':
@@ -1437,6 +1711,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 PopupMenuItem(value: _isClosed ? 'reopen' : 'close', child: Text(strings(_isClosed ? 'reopenGroup' : 'closeGroup'))),
               PopupMenuItem(value: _pinned ? 'unpin' : 'pin', child: Text(strings(_pinned ? 'unpin' : 'pin'))),
               PopupMenuItem(value: _muted ? 'unmute' : 'mute', child: Text(strings(_muted ? 'unmute' : 'mute'))),
+              PopupMenuItem(value: 'safety', child: Text(strings('safetyCode'))),
               PopupMenuItem(value: 'archive', child: Text(strings('archive'))),
             ],
           ),
@@ -1612,11 +1887,40 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _openGames() async {
     final strings = AppScope.of(context).strings;
-    final other = _people.keys.where((id) => id != _me).firstOrNull;
-    if (other == null || _isGroup) {
+    String? other = _people.keys.where((id) => id != _me).firstOrNull;
+    if (other == null) {
       _snack(strings('gamesDirectOnly'));
       return;
     }
+    if (_isGroup) {
+      // Games are for two players: in a group the starter picks one member.
+      final candidates = _people.entries.where((e) => e.key != _me).toList();
+      other = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (sheet) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(strings('pickOpponent'), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+              ),
+              for (final e in candidates)
+                ListTile(
+                  leading: const Icon(Icons.person),
+                  title: Text(e.value.name),
+                  onTap: () => Navigator.pop(sheet, e.key),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (other == null || !mounted) return;
+    }
+    final opponent = other;
     final kind = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
@@ -1646,29 +1950,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final api = AppScope.of(context).api;
     final me = _me;
     try {
-      final players = [me, other];
-      final full = kind == 'rps'
-          ? rpsStart(players)
-          : kind == 'memory'
-              ? memoryStart(players, DateTime.now().millisecondsSinceEpoch)
-              : kind == 'xo'
-                  ? tttStart(players)
-                  : kind == 'word'
-                      ? wordStart(players, DateTime.now().millisecondsSinceEpoch)
-                      : kind == 'wyr'
-                          ? wyrStart(players)
-                          : kind == 'trivia'
-                              ? triviaStart(players)
-                              : kind == 'draw'
-                                  ? drawStart(players, DateTime.now().millisecondsSinceEpoch)
-                                  : kind == 'forbidden'
-                                      ? forbiddenStart(players, DateTime.now().millisecondsSinceEpoch)
-                                      : <String, dynamic>{'players': players};
-      // The answer to a guessing game never goes into the row both players
-      // stream; it goes to the private table only the setter can read.
-      final secret = gameSecretOf(full);
-      final game = await api.createGame(widget.conversationId, kind, publicGameState(full));
-      if (secret.isNotEmpty) await api.setGameSecret(game['id'] as String, secret);
+      final players = [me, opponent];
+      // The server builds the opening state, picks the content and keeps the
+      // answer; the players only ever send moves.
+      final game = await api.createGame(widget.conversationId, kind, players: players);
       await api.sendGame(widget.conversationId, game['id'] as String);
     } catch (_) {
       if (mounted) _snack(strings('uploadFailed'));
@@ -1686,7 +1971,7 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            m.deletedForAll ? Text(strings('messageDeleted'), style: const TextStyle(fontStyle: FontStyle.italic)) : Image.asset('assets/stickers/s_${m.body}.webp', width: 120, height: 120),
+            m.deletedForAll || m.locked ? Text(strings(m.deletedForAll ? 'messageDeleted' : 'cannotOpen'), style: const TextStyle(fontStyle: FontStyle.italic)) : Image.asset('assets/stickers/s_${m.body}.webp', width: 120, height: 120),
             Text(_time(m.createdAt), style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6))),
           ],
         ),
@@ -1770,9 +2055,9 @@ class _ChatScreenState extends State<ChatScreen> {
           if (m.isMedia && !m.deletedForAll) _mediaView(m, fg),
           if (!(m.isMedia && !m.deletedForAll))
           Text(
-            m.deletedForAll ? strings('messageDeleted') : m.body,
+            m.deletedForAll ? strings('messageDeleted') : (m.locked ? strings('cannotOpen') : m.body),
             textDirection: directionOf(m.body),
-            style: TextStyle(color: fg, fontSize: 16, fontStyle: m.deletedForAll ? FontStyle.italic : FontStyle.normal),
+            style: TextStyle(color: fg, fontSize: 16, fontStyle: m.deletedForAll || m.locked ? FontStyle.italic : FontStyle.normal),
           ),
           const SizedBox(height: 2),
           Row(
@@ -1874,7 +2159,7 @@ class SettingsScreen extends StatelessWidget {
               ),
             ),
             title: Text(state.me?.name ?? ''),
-            subtitle: Text('\u200E${state.me?.phone ?? ''}\u200E'),
+            subtitle: Text('\u200E@${state.me?.username ?? ''}\u200E'),
           ),
           ListTile(
             leading: const Icon(Icons.edit_note),
@@ -1930,9 +2215,48 @@ class SettingsScreen extends StatelessWidget {
             title: Text(strings('about')),
             subtitle: Text(strings('aboutBody')),
           ),
+          if (!kIsWeb) ...[
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: Text(strings('exportCopy')),
+              subtitle: Text(strings('exportCopyBody')),
+              onTap: () async {
+                final text = await state.api.exportLocalCopy();
+                if (text == null || !context.mounted) return;
+                final path = await FilePicker.saveFile(
+                  fileName: 'lamma-my-chats.json',
+                  bytes: Uint8List.fromList(utf8.encode(text)),
+                );
+                if (context.mounted && path != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('exportDone'))));
+                }
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_sweep_outlined),
+              title: Text(strings('eraseCopy')),
+              subtitle: Text(strings('eraseCopyBody')),
+              onTap: () async {
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (d) => AlertDialog(
+                    title: Text(strings('eraseCopy')),
+                    content: Text(strings('eraseCopyBody')),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(d, false), child: Text(strings('cancel'))),
+                      TextButton(onPressed: () => Navigator.pop(d, true), child: Text(strings('eraseCopy'))),
+                    ],
+                  ),
+                );
+                if (ok == true) await state.api.eraseLocalCopy();
+              },
+            ),
+          ],
           ListTile(
             leading: const Icon(Icons.logout),
             title: Text(strings('signOut')),
+            subtitle: kIsWeb ? null : Text(strings('copyNote')),
             onTap: () {
               state.signOut();
               Navigator.of(context).popUntil((route) => route.isFirst);
@@ -1979,9 +2303,10 @@ String formatDuration(int ms) {
 }
 
 class VoiceBubble extends StatefulWidget {
-  const VoiceBubble({super.key, required this.url, required this.durationMs, required this.color});
+  const VoiceBubble({super.key, required this.bytes, required this.mime, required this.durationMs, required this.color});
 
-  final String? url;
+  final Uint8List? bytes;
+  final String mime;
   final int durationMs;
   final Color color;
 
@@ -2021,13 +2346,13 @@ class _VoiceBubbleState extends State<VoiceBubble> {
   }
 
   Future<void> _toggle() async {
-    final url = widget.url;
-    if (url == null) return;
+    final bytes = widget.bytes;
+    if (bytes == null) return;
     if (_playing) {
       await _player.pause();
       setState(() => _playing = false);
     } else {
-      await _player.play(UrlSource(url));
+      await _player.play(BytesSource(bytes, mimeType: widget.mime));
       setState(() => _playing = true);
     }
   }
@@ -2039,7 +2364,7 @@ class _VoiceBubbleState extends State<VoiceBubble> {
       child: Row(
         children: [
           IconButton(
-            onPressed: widget.url == null ? null : _toggle,
+            onPressed: widget.bytes == null ? null : _toggle,
             icon: Icon(_playing ? Icons.pause_circle_filled : Icons.play_circle_fill, color: widget.color, size: 36),
           ),
           Expanded(
@@ -2108,6 +2433,17 @@ class _GameCardState extends State<GameCard> {
   Map<String, dynamic>? _game;
   Map<String, dynamic> _secret = const <String, dynamic>{};
   bool _busy = false;
+
+  /// Whose side the card draws. A player sees their own side; a member who is
+  /// only watching sees the first player's side, read-only.
+  String get _viewer {
+    final st = _game?['state'];
+    final pl = (st is Map ? st['players'] : null) as List?;
+    if (pl == null || pl.isEmpty) return widget.me;
+    final ids = pl.map((e) => e.toString()).toList();
+    return ids.contains(widget.me) ? widget.me : ids.first;
+  }
+
   bool _started = false;
   bool _askedSecret = false;
 
@@ -2172,7 +2508,7 @@ class _GameCardState extends State<GameCard> {
     }
     if (state.containsKey('deck')) return strings('memoryMatch');
     if (state.containsKey('board')) return strings('ticTacToe');
-    if (state.containsKey('word')) return strings('wordGuess');
+    if (_game?['kind'] == 'word' || state.containsKey('word')) return strings('wordGuess');
     if (state.containsKey('votes')) return strings('wouldYouRather');
     if (state.containsKey('cells')) return strings('drawGuess');
     if (state.containsKey('clues')) return strings('forbiddenWord');
@@ -2182,12 +2518,12 @@ class _GameCardState extends State<GameCard> {
 
   Widget _closedView(Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from((state['players'] as List?) ?? const []);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.isEmpty ? '' : players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.isEmpty ? '' : players.first);
     final winner = state['winner'] as String?;
     final theirName = widget.names[other] ?? '';
     final line = winner == null
         ? strings('gameClosed')
-        : winner == widget.me
+        : winner == _viewer
             ? strings('youWon')
             : strings('youLost', {'name': theirName});
     return Column(
@@ -2211,12 +2547,9 @@ class _GameCardState extends State<GameCard> {
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
     final strings = AppScope.of(context).strings;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = <String, dynamic>{...state, 'over': true, 'abandoned': true};
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'end': widget.me});
-      await api.saveGame(widget.gameId, next, status: 'abandoned');
+      final next = await api.gameMove(widget.gameId, {'a': 'end'});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': 'abandoned'});
     } catch (_) {
       if (mounted) {
@@ -2234,10 +2567,7 @@ class _GameCardState extends State<GameCard> {
     final strings = AppScope.of(context).strings;
     setState(() => _busy = true);
     try {
-      final state = Map<String, dynamic>.from(g['state'] as Map);
-      final next = rpsApply(state, widget.me, choice);
-      await api.addGameMove(widget.gameId, {'pick': choice});
-      await api.saveGame(widget.gameId, next, status: next['winner'] != null ? 'finished' : null);
+      final next = await api.gameMove(widget.gameId, {'a': 'pick', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next});
     } catch (_) {
       if (mounted) {
@@ -2252,12 +2582,9 @@ class _GameCardState extends State<GameCard> {
     final g = _game;
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = forbiddenClue(state, widget.me, clue);
-    if (identical(next, state)) return;
-    setState(() => _game = {...g, 'state': next});
     try {
-      await api.saveGame(widget.gameId, next, status: null);
+      final next = await api.gameMove(widget.gameId, {'a': 'clue', 'choice': clue});
+      if (mounted) setState(() => _game = {...g, 'state': next});
     } catch (_) {
       if (mounted) setState(() => _game = g);
     }
@@ -2270,8 +2597,7 @@ class _GameCardState extends State<GameCard> {
     final strings = AppScope.of(context).strings;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'choice': choice});
-      final next = await api.gameGuess(widget.gameId, choice);
+      final next = await api.gameMove(widget.gameId, {'a': 'guess', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': 'finished'});
     } catch (_) {
       if (mounted) {
@@ -2284,7 +2610,7 @@ class _GameCardState extends State<GameCard> {
 
   Widget _forbiddenView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final target = (_secret['target'] as String?) ?? (state['reveal'] as String?) ?? '';
     final options = List<String>.from((state['options'] as List?) ?? const []);
     final clues = List<String>.from((state['clues'] as List?) ?? const []);
@@ -2292,14 +2618,14 @@ class _GameCardState extends State<GameCard> {
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final hitForbidden = state['hitForbidden'] == true;
-    final iPick = players.isNotEmpty && players[0] == widget.me;
+    final iPick = players.isNotEmpty && players[0] == _viewer;
     final theirName = widget.names[other] ?? '';
     final ready = picked.length >= 3;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == widget.me ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -2394,12 +2720,9 @@ class _GameCardState extends State<GameCard> {
     final g = _game;
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = drawPaint(state, widget.me, index, colour);
-    if (identical(next, state)) return;
-    setState(() => _game = {...g, 'state': next});
     try {
-      await api.saveGame(widget.gameId, next, status: null);
+      final next = await api.gameMove(widget.gameId, {'a': 'paint', 'index': index, 'colour': colour});
+      if (mounted) setState(() => _game = {...g, 'state': next});
     } catch (_) {
       if (mounted) setState(() => _game = g);
     }
@@ -2412,8 +2735,7 @@ class _GameCardState extends State<GameCard> {
     final strings = AppScope.of(context).strings;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'choice': choice});
-      final next = await api.gameGuess(widget.gameId, choice);
+      final next = await api.gameMove(widget.gameId, {'a': 'guess', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': 'finished'});
     } catch (_) {
       if (mounted) {
@@ -2426,19 +2748,19 @@ class _GameCardState extends State<GameCard> {
 
   Widget _drawView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final word = (_secret['target'] as String?) ?? (state['reveal'] as String?) ?? '';
     final options = List<String>.from((state['options'] as List?) ?? const []);
     final cells = List<int>.from((state['cells'] as List?) ?? const []);
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
-    final iDraw = players.isNotEmpty && players[0] == widget.me;
+    final iDraw = players.isNotEmpty && players[0] == _viewer;
     final theirName = widget.names[other] ?? '';
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == widget.me ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -2548,13 +2870,9 @@ class _GameCardState extends State<GameCard> {
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
     final strings = AppScope.of(context).strings;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = triviaAnswer(state, widget.me, choice);
-    if (identical(next, state)) return;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'choice': choice});
-      await api.saveGame(widget.gameId, next, status: next['over'] == true ? 'finished' : null);
+      final next = await api.gameMove(widget.gameId, {'a': 'answer', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next});
     } catch (_) {
       if (mounted) {
@@ -2567,7 +2885,7 @@ class _GameCardState extends State<GameCard> {
 
   Widget _triviaView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final turn = state['turn'] as int? ?? 0;
@@ -2575,15 +2893,15 @@ class _GameCardState extends State<GameCard> {
     final q = triviaBank[over ? triviaBank.length - 1 : index];
     final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final last = state['last'] as Map?;
-    final myScore = (scores[widget.me] ?? 0) as int;
+    final myScore = (scores[_viewer] ?? 0) as int;
     final theirScore = (scores[other] ?? 0) as int;
     final theirName = widget.names[other] ?? '';
-    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == widget.me;
+    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == null ? strings('tie') : (winner == widget.me ? strings('youWon') : strings('youLost', {'name': theirName})),
+        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName})),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -2602,12 +2920,15 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: Text(widget.names[widget.me] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
-            Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-          ],
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
+            children: [
+              Expanded(child: Text(widget.names[_viewer] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+              Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
+              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+            ],
+          ),
         ),
         const SizedBox(height: 10),
         Text(q.q, style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: ink)),
@@ -2649,13 +2970,9 @@ class _GameCardState extends State<GameCard> {
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
     final strings = AppScope.of(context).strings;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = wyrVote(state, widget.me, choice);
-    if (identical(next, state)) return;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'vote': choice});
-      await api.saveGame(widget.gameId, next, status: next['over'] == true ? 'finished' : null);
+      final next = await api.gameMove(widget.gameId, {'a': 'vote', 'choice': choice});
       if (mounted) setState(() => _game = {...g, 'state': next});
     } catch (_) {
       if (mounted) {
@@ -2668,23 +2985,23 @@ class _GameCardState extends State<GameCard> {
 
   Widget _wyrView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final index = (state['index'] as int? ?? 0).clamp(0, wyrQuestions.length - 1);
     final q = wyrQuestions[over ? wyrQuestions.length - 1 : index];
     final votes = Map<String, dynamic>.from((state['votes'] as Map?) ?? const {});
-    final myVote = votes[widget.me] as String?;
+    final myVote = votes[_viewer] as String?;
     final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final last = state['last'] as Map?;
-    final myScore = (scores[widget.me] ?? 0) as int;
+    final myScore = (scores[_viewer] ?? 0) as int;
     final theirScore = (scores[other] ?? 0) as int;
     final theirName = widget.names[other] ?? '';
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == null ? strings('tie') : (winner == widget.me ? strings('youWon') : strings('youLost', {'name': theirName})),
+        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName})),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -2721,12 +3038,15 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: Text(widget.names[widget.me] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
-            Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-          ],
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
+            children: [
+              Expanded(child: Text(widget.names[_viewer] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+              Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
+              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+            ],
+          ),
         ),
         const SizedBox(height: 10),
         Row(children: [option(q[0]), option(q[1])]),
@@ -2750,8 +3070,7 @@ class _GameCardState extends State<GameCard> {
     final strings = AppScope.of(context).strings;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'letter': letter});
-      final next = await api.gameGuess(widget.gameId, letter);
+      final next = await api.gameMove(widget.gameId, {'a': 'letter', 'choice': letter});
       if (mounted) setState(() => _game = {...g, 'state': next, 'status': next['over'] == true ? 'finished' : null});
     } catch (_) {
       if (mounted) {
@@ -2772,12 +3091,12 @@ class _GameCardState extends State<GameCard> {
     final maxWrong = state['maxWrong'] as int? ?? 6;
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
-    final iGuess = guesser == widget.me;
-    final theirName = widget.names[winner == widget.me ? (iGuess ? picker : guesser) : (iGuess ? picker : guesser)] ?? '';
+    final iGuess = guesser == _viewer;
+    final theirName = widget.names[winner == _viewer ? (iGuess ? picker : guesser) : (iGuess ? picker : guesser)] ?? '';
 
     final Widget status;
     if (over) {
-      final iWon = winner == widget.me;
+      final iWon = winner == _viewer;
       status = Text(
         iWon ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
@@ -2861,13 +3180,9 @@ class _GameCardState extends State<GameCard> {
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
     final strings = AppScope.of(context).strings;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = tttPlay(state, widget.me, index);
-    if (identical(next, state)) return;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'index': index});
-      await api.saveGame(widget.gameId, next, status: next['over'] == true ? 'finished' : null);
+      final next = await api.gameMove(widget.gameId, {'a': 'play', 'index': index});
       if (mounted) setState(() => _game = {...g, 'state': next});
     } catch (_) {
       if (mounted) {
@@ -2880,22 +3195,22 @@ class _GameCardState extends State<GameCard> {
 
   Widget _xoView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final board = state['board'] as String? ?? emptyBoard();
     final turn = state['turn'] as int? ?? 0;
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final line = List<int>.from((state['line'] as List?) ?? const []);
-    final myName = widget.names[widget.me] ?? '';
+    final myName = widget.names[_viewer] ?? '';
     final theirName = widget.names[other] ?? '';
-    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == widget.me;
+    final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
 
     final Widget status;
     if (over) {
       status = Text(
         winner == null
             ? strings('tie')
-            : winner == widget.me
+            : winner == _viewer
                 ? strings('youWon')
                 : strings('youLost', {'name': theirName}),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
@@ -2975,18 +3290,13 @@ class _GameCardState extends State<GameCard> {
     if (g == null || _busy) return;
     final api = AppScope.of(context).api;
     final strings = AppScope.of(context).strings;
-    final state = Map<String, dynamic>.from(g['state'] as Map);
-    final next = memoryFlip(state, widget.me, index);
-    if (identical(next, state)) return;
     setState(() => _busy = true);
     try {
-      await api.addGameMove(widget.gameId, {'index': index});
-      await api.saveGame(widget.gameId, next, status: next['over'] == true ? 'finished' : null);
+      final next = await api.gameMove(widget.gameId, {'a': 'flip', 'index': index});
       if (mounted) setState(() => _game = {...g, 'state': next});
       if (next['missPending'] == true) {
         await Future<void>.delayed(const Duration(milliseconds: 950));
-        final settled = memorySettle(next);
-        await api.saveGame(widget.gameId, settled, status: null);
+        final settled = await api.gameMove(widget.gameId, {'a': 'settle'});
         if (mounted) setState(() => _game = {...g, 'state': settled});
       }
     } catch (_) {
@@ -3000,7 +3310,7 @@ class _GameCardState extends State<GameCard> {
 
   Widget _memoryView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final deck = List<int>.from(state['deck'] as List);
     final open = List<int>.from((state['open'] as List?) ?? const []);
@@ -3008,16 +3318,16 @@ class _GameCardState extends State<GameCard> {
     final turn = state['turn'] as int? ?? 0;
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
-    final myName = widget.names[widget.me] ?? '';
+    final myName = widget.names[_viewer] ?? '';
     final theirName = widget.names[other] ?? '';
-    final myScore = (scores[widget.me] ?? 0) as int;
+    final myScore = (scores[_viewer] ?? 0) as int;
     final theirScore = (scores[other] ?? 0) as int;
-    final myTurn = players.isNotEmpty && players[turn % players.length] == widget.me;
+    final myTurn = players.isNotEmpty && players[turn % players.length] == _viewer;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == null ? strings('tie') : (winner == widget.me ? strings('youWon') : strings('youLost', {'name': theirName})),
+        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName})),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -3035,12 +3345,15 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
-            Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-          ],
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
+            children: [
+              Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+              Text('$myScore : $theirScore', textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
+              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+            ],
+          ),
         ),
         const SizedBox(height: 10),
         GridView.count(
@@ -3104,6 +3417,19 @@ class _GameCardState extends State<GameCard> {
     if (closed) {
       return _closedView(state, ink, accent, strings);
     }
+    final playerIds = ((state['players'] as List?) ?? const []).map((e) => e.toString()).toList();
+    final spectator = playerIds.isNotEmpty && !playerIds.contains(widget.me);
+    if (spectator) {
+      final who = playerIds.map((id) => widget.names[id] ?? '').where((n) => n.isNotEmpty).join(' - ');
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          IgnorePointer(child: _gameView(context, state, ink, accent, SpectatorStrings(strings.isArabic, widget.names[playerIds.first] ?? ''))),
+          const SizedBox(height: 4),
+          Text(strings('watching', {'who': who}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.7))),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3134,7 +3460,7 @@ class _GameCardState extends State<GameCard> {
     if (state.containsKey('board')) {
       return _xoView(context, state, ink, accent, strings);
     }
-    if (state.containsKey('word')) {
+    if (_game?['kind'] == 'word' || state.containsKey('word')) {
       return _wordView(context, state, ink, accent, strings);
     }
     if (state.containsKey('votes')) {
@@ -3150,21 +3476,21 @@ class _GameCardState extends State<GameCard> {
       return _forbiddenView(context, state, ink, accent, strings);
     }
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != widget.me, orElse: () => players.first);
+    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final picks = Map<String, dynamic>.from((state['picks'] as Map?) ?? const {});
     final winner = state['winner'] as String?;
     final last = state['last'] as Map?;
-    final myPick = picks[widget.me] as String?;
-    final myName = widget.names[widget.me] ?? '';
+    final myPick = picks[_viewer] as String?;
+    final myName = widget.names[_viewer] ?? '';
     final theirName = widget.names[other] ?? '';
-    final myScore = (scores[widget.me] ?? 0) as int;
+    final myScore = (scores[_viewer] ?? 0) as int;
     final theirScore = (scores[other] ?? 0) as int;
 
     Widget status;
     if (winner != null) {
       status = Text(
-        winner == widget.me ? strings('youWon') : strings('youLost', {'name': theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName}),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else if (myPick != null) {
@@ -3192,16 +3518,19 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            Text(
-              '$myScore : $theirScore',
-              textDirection: TextDirection.ltr,
-              style: TextStyle(fontWeight: FontWeight.w800, color: accent),
-            ),
-            Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-          ],
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
+            children: [
+              Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+              Text(
+                '$myScore : $theirScore',
+                textDirection: TextDirection.ltr,
+                style: TextStyle(fontWeight: FontWeight.w800, color: accent),
+              ),
+              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+            ],
+          ),
         ),
         const SizedBox(height: 10),
         status,
@@ -3241,7 +3570,7 @@ class _GameCardState extends State<GameCard> {
             '${(() {
               final result = last['result'] as String? ?? '';
               if (result == 'draw') return strings('tie');
-              return result == 'win:${widget.me}' ? strings('youWon') : strings('youLost', {'name': theirName});
+              return result == 'win:${_viewer}' ? strings('youWon') : strings('youLost', {'name': theirName});
             })()}',
             style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)),
           ),
