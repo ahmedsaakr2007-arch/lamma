@@ -1,6 +1,7 @@
 -- Lamma live schema dump - fresh-database source of truth
 -- Project: ihrpcuwryvsozqrgzvsf (Supabase, free plan). Read from live catalogs on 2026-12-06,
--- after the 09:34 table-privilege revoke and the 09:37 default-privilege revoke.
+-- after the 09:34 table-privilege revoke, the 09:37 default-privilege revoke, and the 10:48-11:20
+-- rate-limiter window.
 -- Generated from live catalogs only (pg_catalog), never from a repo file. Not executed anywhere.
 --
 -- This file both CREATES and RESTRICTS. A restore script that only adds grants is how a database
@@ -43,6 +44,19 @@
 --    SET search_path); owners are restated after each.
 -- 8. Constraint and index definitions come from pg_get_constraintdef/pg_get_indexdef, so references
 --    inside them are unqualified: run with public in search_path.
+-- 9. Rate limiting: rate_events, rate_take and rate_guard are here with their triggers on messages and
+--    conversations. The media branch of rate_guard tests tg_table_name='objects', so it would need a
+--    trigger on storage.objects, and live has none: the only two triggers there are storage's own
+--    protect_objects_delete and update_objects_updated_at. Media uploads are NOT rate limited, and that
+--    is a DECISION, not an oversight (main, 2026-12-06 10:57): no code of ours goes inside a
+--    platform-managed table for a project this small - if the platform changes that schema the trigger
+--    either vanishes silently or breaks uploads. If media abuse ever shows up, the fix is a bucket-level
+--    policy or a server-side upload path, never a trigger on storage.objects.
+-- 10. Connection logging is OFF and cannot be turned on from SQL: alter role postgres set
+--    log_connections fails 55P02 (cannot be set after connection start) and alter system fails 42501.
+--    DECISION (main, 2026-12-06 10:57): dropped - no support ticket, slow queries are the half that pays
+--    for itself. Slow-query logging IS on: alter role postgres set log_min_duration_statement = '1s', and
+--    it was proven to emit - a 1202.983 ms statement appeared in postgres_logs at 08:55:37Z on 2026-12-06.
 
 
 -- ---------- default-privilege baseline (runs before anything is created)
@@ -74,6 +88,8 @@ create sequence if not exists public.game_moves_id_seq;
 alter sequence public.game_moves_id_seq owned by public.game_moves.id;
 create sequence if not exists public.messages_id_seq;
 alter sequence public.messages_id_seq owned by public.messages.id;
+create sequence if not exists public.rate_events_id_seq;
+alter sequence public.rate_events_id_seq owned by public.rate_events.id;
 
 -- ---------- tables
 
@@ -195,6 +211,12 @@ create table if not exists public.profiles (
     username text,
     public_key text
 );
+create table if not exists public.rate_events (
+    id bigint default nextval('rate_events_id_seq'::regclass) not null,
+    user_id uuid not null,
+    action text not null,
+    at timestamp with time zone default now() not null
+);
 create table if not exists public.reactions (
     message_id bigint not null,
     user_id uuid not null,
@@ -274,6 +296,7 @@ alter table profiles add constraint profiles_id_fkey FOREIGN KEY (id) REFERENCES
 alter table profiles add constraint profiles_len CHECK ((((display_name IS NULL) OR (char_length(display_name) <= 60)) AND ((status_text IS NULL) OR (char_length(status_text) <= 140)) AND ((phone_e164 IS NULL) OR (char_length(phone_e164) <= 20)) AND ((avatar_url IS NULL) OR (char_length(avatar_url) <= 500))));
 alter table profiles add constraint profiles_public_key_len CHECK (((public_key IS NULL) OR ((char_length(public_key) >= 40) AND (char_length(public_key) <= 64))));
 alter table profiles add constraint profiles_username_fmt CHECK (((username IS NULL) OR (username ~ '^[a-z0-9_]{3,20}$'::text)));
+alter table rate_events add constraint rate_events_pkey PRIMARY KEY (id);
 alter table reactions add constraint reactions_pkey PRIMARY KEY (message_id, user_id, emoji);
 alter table reactions add constraint reactions_message_id_fkey FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE;
 alter table reactions add constraint reactions_user_id_fkey FOREIGN KEY (user_id) REFERENCES profiles(id) ON DELETE CASCADE;
@@ -289,20 +312,10 @@ alter table typing add constraint typing_user_id_fkey FOREIGN KEY (user_id) REFE
 CREATE INDEX conversation_keys_user_idx ON public.conversation_keys USING btree (user_id, conversation_id);
 CREATE INDEX messages_conversation_idx ON public.messages USING btree (conversation_id, id DESC);
 CREATE UNIQUE INDEX profiles_username_key ON public.profiles USING btree (username);
+CREATE INDEX rate_events_lookup ON public.rate_events USING btree (user_id, action, at DESC);
 
 -- ---------- functions (dependency order: helper before caller)
 
-CREATE OR REPLACE FUNCTION public.find_by_username(name text)
- RETURNS TABLE(id uuid, display_name text, avatar_url text, status_text text, last_seen_at timestamp with time zone, created_at timestamp with time zone, username text)
- LANGUAGE sql
- STABLE SECURITY DEFINER
- SET search_path TO 'public'
-AS $function$
-  select p.id, p.display_name, p.avatar_url, p.status_text, p.last_seen_at, p.created_at, p.username
-  from public.profiles p where p.username = lower(trim(name)) and p.id <> auth.uid() limit 1;
-$function$
-;
-alter function find_by_username(text) owner to postgres;
 CREATE OR REPLACE FUNCTION public.game_draw_sets()
  RETURNS jsonb
  LANGUAGE sql
@@ -562,6 +575,33 @@ begin
 end $function$
 ;
 alter function mail_pick(date,integer) owner to postgres;
+CREATE OR REPLACE FUNCTION public.rate_take(p_action text, p_limit integer, p_window interval)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare
+  v_uid uuid := auth.uid();
+  v_key text := p_action || '|' || p_window::text;
+  v_count integer;
+begin
+  if v_uid is null then
+    return;
+  end if;
+  select count(*) into v_count from public.rate_events
+   where user_id = v_uid and action = v_key and at > now() - p_window;
+  if v_count >= p_limit then
+    raise exception 'rate_limited' using errcode = 'PT429',
+      detail = format('%s per %s', p_limit, p_window), hint = p_action;
+  end if;
+  insert into public.rate_events (user_id, action) values (v_uid, v_key);
+  if random() < 0.01 then
+    delete from public.rate_events where at < now() - interval '2 days';
+  end if;
+end $function$
+;
+alter function rate_take(text,integer,interval) owner to postgres;
 CREATE OR REPLACE FUNCTION public.shares_chat(other uuid)
  RETURNS boolean
  LANGUAGE sql
@@ -595,6 +635,22 @@ AS $function$
 $function$
 ;
 alter function chat_key_status(uuid) owner to postgres;
+CREATE OR REPLACE FUNCTION public.find_by_username(name text)
+ RETURNS TABLE(id uuid, display_name text, avatar_url text, status_text text, last_seen_at timestamp with time zone, created_at timestamp with time zone, username text)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+begin
+  perform public.rate_take('find_username', 120, interval '1 hour');
+  return query
+    select p.id, p.display_name, p.avatar_url, p.status_text, p.last_seen_at, p.created_at, p.username
+    from public.profiles p
+    where p.username = lower(trim(name)) and p.id <> auth.uid()
+    limit 1;
+end $function$
+;
+alter function find_by_username(text) owner to postgres;
 CREATE OR REPLACE FUNCTION public.game_move(p_game uuid, p_action jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1067,6 +1123,27 @@ begin
 end $function$
 ;
 alter function game_start(uuid,text,uuid[]) owner to postgres;
+CREATE OR REPLACE FUNCTION public.rate_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+begin
+  if tg_table_name = 'messages' then
+    perform public.rate_take('message', 120, interval '1 minute');
+    perform public.rate_take('message', 1500, interval '1 hour');
+  elsif tg_table_name = 'conversations' then
+    perform public.rate_take('conversation', 10, interval '1 hour');
+    perform public.rate_take('conversation', 40, interval '1 day');
+  elsif tg_table_name = 'objects' and new.bucket_id = 'media' then
+    perform public.rate_take('media', 20, interval '5 minutes');
+    perform public.rate_take('media', 100, interval '1 hour');
+  end if;
+  return new;
+end $function$
+;
+alter function rate_guard() owner to postgres;
 CREATE OR REPLACE FUNCTION public.game_guess(p_game uuid, p_choice jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1093,8 +1170,10 @@ alter function game_guess(uuid,jsonb) owner to postgres;
 CREATE TRIGGER members_insert_guard BEFORE INSERT ON public.conversation_members FOR EACH ROW EXECUTE FUNCTION guard_member_insert();
 CREATE TRIGGER members_update_guard BEFORE UPDATE ON public.conversation_members FOR EACH ROW EXECUTE FUNCTION guard_member_update();
 CREATE TRIGGER conversations_update_guard BEFORE UPDATE ON public.conversations FOR EACH ROW EXECUTE FUNCTION guard_conversation_update();
+CREATE TRIGGER rate_guard_conversations BEFORE INSERT ON public.conversations FOR EACH ROW EXECUTE FUNCTION rate_guard();
 CREATE TRIGGER games_status_guard BEFORE INSERT OR UPDATE ON public.games FOR EACH ROW EXECUTE FUNCTION games_status_guard();
 CREATE TRIGGER messages_update_guard BEFORE UPDATE ON public.messages FOR EACH ROW EXECUTE FUNCTION guard_message_update();
+CREATE TRIGGER rate_guard_messages BEFORE INSERT ON public.messages FOR EACH ROW EXECUTE FUNCTION rate_guard();
 
 -- on the Supabase-managed auth schema, for reference only:
 CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION handle_new_user();
@@ -1114,6 +1193,7 @@ alter table public.mail_senders enable row level security;
 alter table public.message_receipts enable row level security;
 alter table public.messages enable row level security;
 alter table public.profiles enable row level security;
+alter table public.rate_events enable row level security;
 alter table public.reactions enable row level security;
 alter table public.scores enable row level security;
 alter table public.typing enable row level security;
@@ -1186,6 +1266,7 @@ revoke all on table public.mail_senders from anon, authenticated, agent_readonly
 revoke all on table public.message_receipts from anon, authenticated, agent_readonly;
 revoke all on table public.messages from anon, authenticated, agent_readonly;
 revoke all on table public.profiles from anon, authenticated, agent_readonly;
+revoke all on table public.rate_events from anon, authenticated, agent_readonly;
 revoke all on table public.reactions from anon, authenticated, agent_readonly;
 revoke all on table public.scores from anon, authenticated, agent_readonly;
 revoke all on table public.typing from anon, authenticated, agent_readonly;
@@ -1205,6 +1286,7 @@ grant SELECT on table public.key_backups to agent_readonly;
 grant SELECT on table public.mail_senders to agent_readonly;
 grant SELECT on table public.message_receipts to agent_readonly;
 grant SELECT on table public.messages to agent_readonly;
+grant SELECT on table public.rate_events to agent_readonly;
 grant SELECT on table public.reactions to agent_readonly;
 grant SELECT on table public.scores to agent_readonly;
 grant SELECT on table public.typing to agent_readonly;
@@ -1262,6 +1344,7 @@ grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on
 grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.message_receipts to postgres;
 grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.messages to postgres;
 grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.profiles to postgres;
+grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.rate_events to postgres;
 grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.reactions to postgres;
 grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.scores to postgres;
 grant DELETE, INSERT, MAINTAIN, REFERENCES, SELECT, TRIGGER, TRUNCATE, UPDATE on table public.typing to postgres;
@@ -1282,6 +1365,7 @@ grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.mail_senders to se
 grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.message_receipts to service_role;
 grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.messages to service_role;
 grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.profiles to service_role;
+grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.rate_events to service_role;
 grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.reactions to service_role;
 grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.scores to service_role;
 grant MAINTAIN, REFERENCES, TRIGGER, TRUNCATE on table public.typing to service_role;
@@ -1378,6 +1462,8 @@ alter table public.message_receipts owner to postgres;
 alter table public.messages owner to postgres;
 alter sequence public.messages_id_seq owner to postgres;
 alter table public.profiles owner to postgres;
+alter table public.rate_events owner to postgres;
+alter sequence public.rate_events_id_seq owner to postgres;
 alter table public.reactions owner to postgres;
 alter table public.scores owner to postgres;
 alter table public.typing owner to postgres;
