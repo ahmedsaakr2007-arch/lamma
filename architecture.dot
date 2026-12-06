@@ -1,8 +1,0 @@
-digraph G {
-  rankdir=LR; node [shape=box, style="rounded,filled", fillcolor="#FFF3EA", color="#9B1B4B", fontname="Helvetica"];
-  phone [label="Flutter app\nAndroid APK"]; web [label="Flutter app\nweb build (Netlify)"];
-  auth [label="Supabase Auth\nphone-number login"]; db [label="Postgres\n+ row-level security"];
-  rt [label="Realtime\nmessages, typing, games"]; st [label="Storage bucket 'media'\nprivate, 25 MB per file"];
-  phone -> auth; web -> auth; phone -> db [label="REST"]; web -> db [label="REST"];
-  db -> rt [label="changes"]; rt -> phone; rt -> web; phone -> st; web -> st;
-}
