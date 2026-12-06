@@ -1,12 +1,16 @@
 name: Android release APK (signed)
 
-# Push to main and manual runs only. No pull_request trigger: this repository is
-# public, and a pull_request event from a fork must never reach these secrets.
+# Push to main builds and checks; pushing a v* tag also publishes a release.
+# Manual runs build only. No pull_request trigger: this repository is public, and a
+# pull_request event from a fork must never reach these secrets.
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
+# The build job only reads. The release job is the one place that gets write access,
+# and it never sees the signing secrets.
 permissions:
   contents: read
 
@@ -14,6 +18,10 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,7 +53,8 @@ jobs:
           echo "LAMMA_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
 
       - name: Record the commit
-        run: echo "SHORT_SHA=${GITHUB_SHA:0:7}" >> "${GITHUB_ENV}"
+        id: meta
+        run: echo "short_sha=${GITHUB_SHA:0:7}" >> "${GITHUB_OUTPUT}"
 
       - name: Dependencies
         run: flutter pub get
@@ -73,10 +82,16 @@ jobs:
           PACKAGE_LINE="$(printf '%s\n' "${BADGING}" | head -1)"
           SHA256="$(sha256sum "${APK}" | cut -d' ' -f1)"
           SIZE="$(stat -c%s "${APK}")"
-          CERT_SHA256="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "${RUNNER_TEMP}/certs.txt" | head -1)"
+          # apksigner prints "V2 Signer: certificate SHA-256 digest: <hex>" (older builds
+          # print "Signer #1 certificate SHA-256 digest: <hex>"), so match the tail only.
+          CERT_SHA256="$(grep -m1 -Eo 'certificate SHA-256 digest: [0-9a-f]{64}' "${RUNNER_TEMP}/certs.txt" | awk '{print $NF}')"
+          if [ -z "${CERT_SHA256}" ]; then
+            echo "Could not read the signer certificate SHA-256 from apksigner output. Failing."
+            exit 1
+          fi
           if printf '%s' "${BADGING}" | grep -q "versionCode='3'"; then VC_OK="yes"; else VC_OK="NO"; fi
           {
-            echo "### Lamma v14 release APK"
+            echo "### Lamma release APK"
             echo ""
             echo "| field | value |"
             echo "| --- | --- |"
@@ -96,7 +111,7 @@ jobs:
       - name: Upload the APK
         uses: actions/upload-artifact@v4
         with:
-          name: lamma-release-apk-v14-${{ env.SHORT_SHA }}
+          name: lamma-release-apk-v14-${{ steps.meta.outputs.short_sha }}
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 1
@@ -105,3 +120,36 @@ jobs:
         if: always()
         run: |
           rm -f "${RUNNER_TEMP}/lamma-release.jks" "${RUNNER_TEMP}/certs.txt"
+
+  release:
+    # Tags only. A push to main or a manual run stops at the build job above.
+    needs: apk
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lamma-release-apk-v14-${{ needs.apk.outputs.short_sha }}
+          path: out
+
+      - name: Rename the asset to lamma.apk
+        run: |
+          set -euo pipefail
+          mv out/app-release.apk out/lamma.apk
+          test -s out/lamma.apk
+          echo "sha256 $(sha256sum out/lamma.apk | cut -d' ' -f1), $(stat -c%s out/lamma.apk) bytes" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Create the release with the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" out/lamma.apk \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Lamma ${TAG}" \
+            --notes "Android build for ${TAG}. arm64 only: a 32-bit device cannot install it. Signed with the Lamma release key." \
+            --verify-tag
