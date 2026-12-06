@@ -1,8 +1,0 @@
-digraph G {
-  rankdir=LR; node [shape=box, style="rounded,filled", fillcolor="#FFF3EA", color="#9B1B4B", fontname="Helvetica"];
-  profiles; conversations; conversation_members; messages; message_receipts; reactions; deleted_messages; typing; games; game_moves; scores; calls;
-  profiles -> conversation_members; conversations -> conversation_members;
-  conversations -> messages; profiles -> messages [label="sender"];
-  messages -> message_receipts; messages -> reactions; messages -> deleted_messages;
-  conversations -> typing; conversations -> games; games -> game_moves; profiles -> scores; conversations -> calls [style=dashed, label="stage 4"];
-}
