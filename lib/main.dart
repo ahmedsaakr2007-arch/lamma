@@ -3446,6 +3446,14 @@ class _GameCardState extends State<GameCard> {
   Map<String, dynamic> _secret = const <String, dynamic>{};
   bool _busy = false;
 
+  /// A card that cannot load says so and offers a retry instead of spinning
+  /// forever, and a stream that goes quiet is backed by a periodic re-read.
+  bool _dead = false;
+  /// Cells painted by the stroke in progress, shown before the server answers.
+  final Map<int, int> _stroke = <int, int>{};
+  Timer? _deadline;
+  Timer? _refreshTick;
+
   /// Whose side the card draws. A player sees their own side; a member who is
   /// only watching sees the first player's side, read-only.
   String get _viewer {
@@ -3469,9 +3477,7 @@ class _GameCardState extends State<GameCard> {
     // The answer of a guessing game is only readable by the player who set it.
     if (!_askedSecret) {
       _askedSecret = true;
-      api.gameSecret(widget.gameId).then((sec) {
-        if (mounted && sec != null && sec.isNotEmpty) setState(() => _secret = sec);
-      }).catchError((_) => null);
+      _loadSecret();
     }
     // Read the row once straight away so the card is not an empty bubble while
     // the realtime stream is still connecting.
@@ -3501,20 +3507,122 @@ class _GameCardState extends State<GameCard> {
     });
     _sub = api.watchGame(widget.gameId).listen((row) {
       if (!mounted) return;
-      setState(() => _game = row);
+      setState(() {
+        _game = row;
+        if (row != null) _dead = false;
+      });
       if (!announced && row != null) {
         announced = true;
         widget.onReady?.call();
       }
     });
+    // Nothing arrived: stop pretending to load and say so.
+    _deadline = Timer(const Duration(seconds: 8), () {
+      if (!mounted || _game != null) return;
+      setState(() => _dead = true);
+    });
+    // The realtime connection can drop one card while chat keeps flowing, and
+    // only a reload brought it back. This re-read is the fallback.
+    _refreshTick = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
   }
 
   @override
   void dispose() {
     _tick?.cancel();
+    _deadline?.cancel();
+    _refreshTick?.cancel();
     _input.dispose();
     _sub?.cancel();
     super.dispose();
+  }
+
+  /// The secret of a guessing game belongs to one player only. Read it again
+  /// whenever it may have just appeared, which for the word game is the moment
+  /// the picker types the word.
+  Future<void> _loadSecret() async {
+    final api = AppScope.of(context).api;
+    try {
+      final sec = await api.gameSecret(widget.gameId);
+      if (mounted && sec != null && sec.isNotEmpty) setState(() => _secret = sec);
+    } catch (_) {
+      // A card without a readable secret still plays; it just cannot show the
+      // owner their own word.
+    }
+  }
+
+  /// Read the row once, outside the realtime stream, and take it if it is
+  /// newer than what the card is showing.
+  Future<void> _refresh() async {
+    if (!mounted) return;
+    final api = AppScope.of(context).api;
+    try {
+      final row = await api.gameById(widget.gameId);
+      if (!mounted) return;
+      if (row == null) {
+        if (_game == null && !_dead) setState(() => _dead = true);
+        return;
+      }
+      if (_secret.isEmpty) _loadSecret();
+      final was = _game == null ? null : '${_game!['state']}';
+      if (was != '${row['state']}') {
+        setState(() {
+          _game = row;
+          _dead = false;
+        });
+      } else if (_dead) {
+        setState(() => _dead = false);
+      }
+    } catch (_) {
+      if (mounted && _game == null) setState(() => _dead = true);
+    }
+  }
+
+  /// The rule of the game, said once at the top of the card so a player knows
+  /// what winning means before committing to a move.
+  static const _winKeys = <String, String>{
+    'rps': 'winRps',
+    'memory': 'winMemory',
+    'xo': 'winXo',
+    'word': 'winWord',
+    'wyr': 'winWyr',
+    'trivia': 'winTrivia',
+    'draw': 'winDraw',
+    'forbidden': 'winForbidden',
+    'c4': 'winC4',
+    'db': 'winDb',
+    'rpsls': 'winRpsls',
+    'hol': 'winHol',
+    'wc': 'winWc',
+    'eg': 'winEg',
+    'sr': 'winSr',
+    'tq': 'winTq',
+  };
+
+  Widget _deadCard(Color ink, Color accent, Strings strings) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.error_outline_rounded, size: 18, color: accent),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(strings('cardDead'),
+                  style: TextStyle(fontWeight: FontWeight.w700, color: ink)),
+            ),
+          ],
+        ),
+        TextButton(
+          onPressed: _refresh,
+          style: TextButton.styleFrom(
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(0, 28),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          child: Text(strings('retryCard'), style: const TextStyle(fontSize: 12)),
+        ),
+      ],
+    );
   }
 
   final TextEditingController _input = TextEditingController();
@@ -3670,8 +3778,8 @@ class _GameCardState extends State<GameCard> {
 
   Widget _forbiddenView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final target = (_secret['target'] as String?) ?? (state['reveal'] as String?) ?? '';
+    final forbiddenWord = (_secret['forbidden'] as String?) ?? '';
     final options = List<String>.from((state['options'] as List?) ?? const []);
     final clues = List<String>.from((state['clues'] as List?) ?? const []);
     final picked = List<String>.from((state['picked'] as List?) ?? const []);
@@ -3679,13 +3787,12 @@ class _GameCardState extends State<GameCard> {
     final winner = state['winner'] as String?;
     final hitForbidden = state['hitForbidden'] == true;
     final iPick = players.isNotEmpty && players[0] == _viewer;
-    final theirName = widget.names[other] ?? '';
     final ready = picked.length >= 3;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -3705,12 +3812,21 @@ class _GameCardState extends State<GameCard> {
             Expanded(child: Text(strings('forbiddenWord'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
           ],
         ),
-        if (iPick) ...[
+        // The describer needs both words: the one to describe and the one his
+        // clues must stay away from. The guesser needs to know a trap exists.
+        if (iPick && target.isNotEmpty) ...[
           const SizedBox(height: 6),
-          Text(
-            strings('drawYourWord', {'word': target}),
-            style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.85)),
-          ),
+          Text(strings('yourWord', {'word': target}),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: ink.withValues(alpha: 0.85))),
+        ],
+        if (iPick && forbiddenWord.isNotEmpty) ...[
+          const SizedBox(height: 2),
+          Text(strings('forbiddenIs', {'word': forbiddenWord}),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent)),
+        ],
+        if (!iPick && !over) ...[
+          const SizedBox(height: 6),
+          Text(strings('forbiddenTrap'), style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.75))),
         ],
         const SizedBox(height: 8),
         Text(
@@ -3755,7 +3871,9 @@ class _GameCardState extends State<GameCard> {
         if (over) ...[
           const SizedBox(height: 6),
           Text(
-            hitForbidden ? strings('forbiddenHit') : strings('answerWas', {'answer': target}),
+            hitForbidden
+                ? '${strings('forbiddenHit')} · ${strings('answerWas', {'answer': target})}'
+                : strings('answerWas', {'answer': target}),
             style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8)),
           ),
         ],
@@ -3776,22 +3894,51 @@ class _GameCardState extends State<GameCard> {
 
   int _colour = 1;
 
-  Future<void> _paint(int index, int colour) async {
+  /// Send a whole stroke at once. The finger can cross forty cells in one
+  /// gesture, and one call per cell would lag behind the hand.
+  Future<void> _paintCells(List<int> cells, int colour) async {
     final g = _game;
-    if (g == null || _busy) return;
+    if (g == null || _busy || cells.isEmpty) return;
     final api = AppScope.of(context).api;
+    setState(() => _busy = true);
     try {
-      final next = await api.gameMove(widget.gameId, {'a': 'paint', 'index': index, 'colour': colour});
-      if (mounted) setState(() => _game = {...g, 'state': next});
+      final next = await api.gameMove(widget.gameId, {'a': 'paint', 'cells': cells, 'colour': colour});
+      if (mounted) {
+        setState(() {
+          _game = {...g, 'state': next};
+          _stroke.clear();
+        });
+      }
     } catch (e, st) {
       LamLog.instance.record('ui', e, st);
       if (mounted) {
-          setState(() => _game = g);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(AppScope.of(context).strings('moveFailed'))),
-          );
-        }
+        setState(() {
+          _game = g;
+          _stroke.clear();
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppScope.of(context).strings('moveFailed'))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Turn a finger position on the board into a cell and remember it.
+  void _strokeAt(Offset local, double side) {
+    if (side <= 0) return;
+    final cell = side / drawGrid;
+    final col = (local.dx / cell).floor().clamp(0, drawGrid - 1);
+    final row = (local.dy / cell).floor().clamp(0, drawGrid - 1);
+    final i = row * drawGrid + col;
+    if (_stroke[i] == _colour) return;
+    setState(() => _stroke[i] = _colour);
+  }
+
+  void _flushStroke() {
+    if (_stroke.isEmpty) return;
+    _paintCells(_stroke.keys.toList(), _colour);
   }
 
   Future<void> _drawPick(int choice) async {
@@ -3815,23 +3962,28 @@ class _GameCardState extends State<GameCard> {
 
   Widget _drawView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final word = (_secret['target'] as String?) ?? (state['reveal'] as String?) ?? '';
     final options = List<String>.from((state['options'] as List?) ?? const []);
     final cells = List<int>.from((state['cells'] as List?) ?? const []);
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final iDraw = players.isNotEmpty && players[0] == _viewer;
-    final theirName = widget.names[other] ?? '';
+    final painted = cells.any((c) => c != 0);
 
+    // Draw has no turns: the painter paints while the guesser watches, so the
+    // line says what each of them can do instead of whose turn it is.
     final Widget status;
     if (over) {
       status = Text(
-        winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
+    } else if (iDraw) {
+      status = Text(strings('drawRole'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+    } else if (painted) {
+      status = _status(strings('yourTurn'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     } else {
-      status = _status(iDraw ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+      status = Text(strings('drawWaitDraw'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -3847,29 +3999,45 @@ class _GameCardState extends State<GameCard> {
         if (iDraw || over) ...[
           const SizedBox(height: 6),
           Text(
-            over ? strings('answerWas', {'answer': word}) : strings('drawYourWord', {'word': word}),
+            over ? strings('answerWas', {'answer': word}) : strings('yourWord', {'word': word}),
             style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.85)),
           ),
         ],
         const SizedBox(height: 8),
-        GridView.count(
-          crossAxisCount: drawGrid,
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          children: [
-            for (var i = 0; i < cells.length; i++)
-              GestureDetector(
-                onTap: (over || !iDraw) ? null : () => _paint(i, _colour),
-                child: Container(
-                  margin: const EdgeInsets.all(0.5),
-                  decoration: BoxDecoration(
-                    color: cells[i] == 0 ? ink.withValues(alpha: widget.mine ? 0.1 : 0.06) : _drawColours[(cells[i] - 1) % _drawColours.length],
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
+        LayoutBuilder(builder: (ctx, cons) {
+          // The board keeps itself square and inside the card, so the palette
+          // and the guess buttons never get pushed under the composer.
+          final room = MediaQuery.sizeOf(context).height * 0.62 - 190;
+          final side = cons.maxWidth < room ? cons.maxWidth : (room < 160 ? 160.0 : room);
+          return SizedBox(
+            width: side,
+            height: side,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (over || !iDraw) ? null : (d) {
+                _strokeAt(d.localPosition, side);
+                _flushStroke();
+              },
+              onPanStart: (over || !iDraw) ? null : (d) => _strokeAt(d.localPosition, side),
+              onPanUpdate: (over || !iDraw) ? null : (d) => _strokeAt(d.localPosition, side),
+              onPanEnd: (over || !iDraw) ? null : (_) => _flushStroke(),
+              onPanCancel: (over || !iDraw) ? null : () => setState(() => _stroke.clear()),
+              child: Column(
+                children: [
+                  for (var r = 0; r < drawGrid; r++)
+                    Expanded(
+                      child: Row(
+                        children: [
+                          for (var c = 0; c < drawGrid; c++)
+                            Expanded(child: _drawCell(r * drawGrid + c, cells, ink)),
+                        ],
+                      ),
+                    ),
+                ],
               ),
-          ],
-        ),
+            ),
+          );
+        }),
         if (!over && iDraw) ...[
           const SizedBox(height: 8),
           Row(
@@ -3932,6 +4100,17 @@ class _GameCardState extends State<GameCard> {
     );
   }
 
+  Widget _drawCell(int i, List<int> cells, Color ink) {
+    final value = _stroke[i] ?? (i < cells.length ? cells[i] : 0);
+    return Container(
+      margin: const EdgeInsets.all(0.5),
+      decoration: BoxDecoration(
+        color: value == 0 ? ink.withValues(alpha: widget.mine ? 0.1 : 0.06) : _drawColours[(value - 1) % _drawColours.length],
+        borderRadius: BorderRadius.circular(2),
+      ),
+    );
+  }
+
   Future<void> _answer(int choice) async {
     final g = _game;
     if (g == null || _busy) return;
@@ -3953,23 +4132,23 @@ class _GameCardState extends State<GameCard> {
 
   Widget _triviaView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final turn = state['turn'] as int? ?? 0;
     final index = (state['index'] as int? ?? 0).clamp(0, triviaBank.length - 1);
-    final q = triviaBank[over ? triviaBank.length - 1 : index];
-    final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final last = state['last'] as Map?;
-    final myScore = (scores[_viewer] ?? 0) as int;
-    final theirScore = (scores[other] ?? 0) as int;
-    final theirName = widget.names[other] ?? '';
+    // The feedback line describes the question that was just answered, and that
+    // question's text and options come back with the answer. Reading them off
+    // the bank by index was what showed the next question's answer instead.
+    final q = over && last != null && (last['question'] as String?) != null
+        ? TriviaQ(last['question'] as String, const <String>[], 0)
+        : triviaBank[index];
     final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName})),
+        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLostSelf')),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -3988,16 +4167,7 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Row(
-            children: [
-              Expanded(child: Text(widget.names[_viewer] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text(lamDigits('$myScore : $theirScore', context), textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
-              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            ],
-          ),
-        ),
+        _scoreRow(state, ink, accent: accent),
         const SizedBox(height: 10),
         Text(q.q, style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: ink)),
         const SizedBox(height: 8),
@@ -4023,7 +4193,7 @@ class _GameCardState extends State<GameCard> {
           Text(
             last['correct'] == true
                 ? strings('correct')
-                : '${strings('wrongAnswer')} - ${strings('answerWas', {'answer': q.options[(last['answer'] as int?) ?? 0]})}',
+                : '${strings('wrongAnswer')} - ${strings('answerWas', {'answer': (last['answerText'] as String?) ?? ''})}',
             style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.8)),
           ),
         ],
@@ -4053,25 +4223,24 @@ class _GameCardState extends State<GameCard> {
   }
 
   Widget _wyrView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
-    final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final over = state['over'] == true;
-    final winner = state['winner'] as String?;
     final index = (state['index'] as int? ?? 0).clamp(0, wyrQuestions.length - 1);
     final q = wyrQuestions[over ? wyrQuestions.length - 1 : index];
     final votes = Map<String, dynamic>.from((state['votes'] as Map?) ?? const {});
-    final myVote = votes[_viewer] as String?;
     final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
+    final myVote = votes[_viewer] as String?;
     final last = state['last'] as Map?;
-    final myScore = (scores[_viewer] ?? 0) as int;
-    final theirScore = (scores[other] ?? 0) as int;
-    final theirName = widget.names[other] ?? '';
+    // Both scores move together here: the server adds one to each player on
+    // every question they answered the same way, so this is how many they
+    // agreed on out of the questions asked.
+    final agreed = (scores[_viewer] as num?)?.toInt() ?? 0;
+    final asked = over ? wyrQuestions.length : index;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName})),
-        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
+        strings('wyrAgree', {'n': lamDigits('$agreed', context), 'm': lamDigits('$asked', context)}),
+        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: accent),
       );
     } else {
       status = _status(myVote == null ? strings('yourTurn') : strings('waitingOther'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
@@ -4107,16 +4276,7 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Row(
-            children: [
-              Expanded(child: Text(widget.names[_viewer] ?? '', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text(lamDigits('$myScore : $theirScore', context), textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
-              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            ],
-          ),
-        ),
+        _scoreRow(state, ink, accent: accent),
         const SizedBox(height: 10),
         Row(children: [option(q[0]), option(q[1])]),
         if (last != null) ...[
@@ -4155,27 +4315,35 @@ class _GameCardState extends State<GameCard> {
     final players = List<String>.from(state['players'] as List);
     final picker = players.isNotEmpty ? players[0] : '';
     final guesser = players.length > 1 ? players[1] : '';
-    final word = (_secret['word'] as String?) ?? (state['reveal'] as String?) ?? '';
-    final found = List<String>.from((state['found'] as List?) ?? const []);
+    final myWord = (_secret['word'] as String?) ?? '';
+    final reveal = (state['reveal'] as String?) ?? '';
+    final pattern = (state['pattern'] as String?) ?? '';
+    final awaiting = state['awaitingWord'] == true;
+    final len = (state['wordLength'] as int?) ?? pattern.length;
     final wrong = List<String>.from((state['wrong'] as List?) ?? const []);
     final maxWrong = state['maxWrong'] as int? ?? 6;
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
+    final iPick = picker == _viewer;
     final iGuess = guesser == _viewer;
-    final theirName = widget.names[winner == _viewer ? (iGuess ? picker : guesser) : (iGuess ? picker : guesser)] ?? '';
+    // The word itself never reaches the guesser, so the boxes come from the
+    // server's pattern: a dot for a letter nobody has found, the letter once it
+    // is found, and the whole word when the game ends.
+    final boxes = (over && reveal.isNotEmpty) ? reveal.split('') : pattern.split('');
 
     final Widget status;
     if (over) {
-      final iWon = winner == _viewer;
       status = Text(
-        iWon ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
+    } else if (awaiting) {
+      status = _status(iPick ? strings('wordPickPrompt') : strings('wordWaitPick'),
+          style: TextStyle(fontWeight: FontWeight.w700, color: ink));
+    } else if (iGuess) {
+      status = _status(strings('yourTurn'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     } else {
-      status = _status(
-        iGuess ? strings('yourTurn') : strings('waitingOther'),
-        style: TextStyle(fontWeight: FontWeight.w700, color: ink),
-      );
+      status = _status(strings('wordWaitGuess'), style: TextStyle(fontWeight: FontWeight.w700, color: ink));
     }
 
     return Column(
@@ -4188,35 +4356,48 @@ class _GameCardState extends State<GameCard> {
             Expanded(child: Text(strings('wordGuess'), style: TextStyle(fontWeight: FontWeight.w800, color: ink))),
           ],
         ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 4,
-          runSpacing: 4,
-          children: [
-            for (final ch in word.split(''))
-              Container(
-                width: 26,
-                height: 32,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: ink.withValues(alpha: widget.mine ? 0.12 : 0.07),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: ink.withValues(alpha: 0.15)),
+        if (iPick && myWord.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(strings('yourWord', {'word': myWord}),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: ink.withValues(alpha: 0.85))),
+        ],
+        if (boxes.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              for (final ch in boxes)
+                Container(
+                  width: 26,
+                  height: 32,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: ink.withValues(alpha: widget.mine ? 0.12 : 0.07),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: ink.withValues(alpha: 0.15)),
+                  ),
+                  child: Text(
+                    ch == '·' ? '؟' : ch,
+                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: ink),
+                  ),
                 ),
-                child: Text(
-                  (over || found.contains(ch)) ? ch : '؟',
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: ink),
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Text(
-          '${strings('wrongLetters')}: ${wrong.isEmpty ? '-' : wrong.join(' ')}'
-          '   ${wrong.length}/$maxWrong',
-          style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)),
-        ),
-        if (!over && iGuess) ...[
+            ],
+          ),
+        ],
+        if (len > 0 || wrong.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            '${strings('wrongLetters')}: ${wrong.isEmpty ? '-' : wrong.join(' ')}'
+            '   ${lamDigits('${wrong.length}', context)}/${lamDigits('$maxWrong', context)}',
+            style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)),
+          ),
+        ],
+        if (!over && awaiting && iPick) ...[
+          const SizedBox(height: 10),
+          _inputRow(strings('wordPickPrompt'), 'setword', strings, ink, accent),
+        ],
+        if (!over && !awaiting && iGuess) ...[
           const SizedBox(height: 10),
           Wrap(
             spacing: 4,
@@ -4227,7 +4408,7 @@ class _GameCardState extends State<GameCard> {
                   width: 28,
                   height: 28,
                   child: OutlinedButton(
-                    onPressed: (_busy || found.contains(l) || wrong.contains(l)) ? null : () => _guess(l),
+                    onPressed: (_busy || pattern.contains(l) || wrong.contains(l)) ? null : () => _guess(l),
                     style: OutlinedButton.styleFrom(
                       padding: EdgeInsets.zero,
                       side: BorderSide(color: accent.withValues(alpha: 0.5)),
@@ -4283,7 +4464,7 @@ class _GameCardState extends State<GameCard> {
             ? strings('tie')
             : winner == _viewer
                 ? strings('youWon')
-                : strings('youLost', {'name': theirName}),
+                : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -4382,24 +4563,18 @@ class _GameCardState extends State<GameCard> {
 
   Widget _memoryView(BuildContext context, Map<String, dynamic> state, Color ink, Color accent, Strings strings) {
     final players = List<String>.from(state['players'] as List);
-    final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
-    final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final deck = List<int>.from(state['deck'] as List);
     final open = List<int>.from((state['open'] as List?) ?? const []);
     final matched = List<int>.from((state['matched'] as List?) ?? const []);
     final turn = state['turn'] as int? ?? 0;
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
-    final myName = widget.names[_viewer] ?? '';
-    final theirName = widget.names[other] ?? '';
-    final myScore = (scores[_viewer] ?? 0) as int;
-    final theirScore = (scores[other] ?? 0) as int;
     final myTurn = players.isNotEmpty && players[turn % players.length] == _viewer;
 
     final Widget status;
     if (over) {
       status = Text(
-        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName})),
+        winner == null ? strings('tie') : (winner == _viewer ? strings('youWon') : strings('youLostSelf')),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -4417,16 +4592,7 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Row(
-            children: [
-              Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text(lamDigits('$myScore : $theirScore', context), textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.w800, color: accent)),
-              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            ],
-          ),
-        ),
+        _scoreRow(state, ink, accent: accent),
         const SizedBox(height: 10),
         GridView.count(
           crossAxisCount: 3,
@@ -4483,6 +4649,7 @@ class _GameCardState extends State<GameCard> {
     final accent = dark ? Colors.white : palette.primary;
     final g = _game;
     if (g == null) {
+      if (_dead) return _deadCard(ink, accent, strings);
       return const SizedBox(height: 56, child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))));
     }
     final state = Map<String, dynamic>.from(g['state'] as Map);
@@ -4499,16 +4666,48 @@ class _GameCardState extends State<GameCard> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          IgnorePointer(child: _gameView(context, state, ink, accent, SpectatorStrings(strings.isArabic, widget.names[playerIds.first] ?? ''))),
+          // A watcher is told who won, not told that they won: the name here is
+          // the winner once the game is settled, never a fixed player.
+          IgnorePointer(
+            child: _gameView(
+              context,
+              state,
+              ink,
+              accent,
+              SpectatorStrings(
+                strings.isArabic,
+                widget.names[(state['winner'] as String?) ?? playerIds.first] ?? '',
+              ),
+            ),
+          ),
           const SizedBox(height: 4),
           Text(strings('watching', {'who': who}), style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.7))),
         ],
       );
     }
+    // A card taller than the space it has pushed its own controls under the
+    // composer, so the body is capped and scrolls inside the card. Draw is the
+    // exception: it is a drag surface, so it sizes its board to fit instead.
+    final winKey = _winKeys[g['kind']];
+    final maxH = MediaQuery.sizeOf(context).height * 0.62;
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (!settled && winKey != null) ...[
+          Text(strings(winKey),
+              style: TextStyle(fontSize: 11, color: ink.withValues(alpha: 0.65))),
+          const SizedBox(height: 6),
+        ],
+        IgnorePointer(ignoring: settled && g['kind'] != 'sr', child: _gameView(context, state, ink, accent, strings)),
+      ],
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        IgnorePointer(ignoring: settled && g['kind'] != 'sr', child: _gameView(context, state, ink, accent, strings)),
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxH),
+          child: g['kind'] == 'draw' ? body : SingleChildScrollView(child: body),
+        ),
         if (!settled) ...[
           const SizedBox(height: 2),
           Align(
@@ -4558,6 +4757,16 @@ class _GameCardState extends State<GameCard> {
           SnackBar(content: Text(strings(action == 'word' ? 'wordHint' : 'guessHint'))));
       return;
     }
+    if (action == 'setword') {
+      if (text.length < 3 || text.length > 14) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('wordLenBad'))));
+        return;
+      }
+      if (!RegExp(r'^[\u0621-\u064A\s]+$').hasMatch(text)) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings('wordNotArabic'))));
+        return;
+      }
+    }
     if (action == 'word') {
       final st = _game?['state'];
       final need = (st is Map ? st['need'] : null)?.toString() ?? '';
@@ -4584,7 +4793,10 @@ class _GameCardState extends State<GameCard> {
       }
     }
     final okMove = await _move({'a': action, 'choice': text});
-    if (okMove) _input.clear();
+    if (okMove) {
+      _input.clear();
+      if (action == 'setword') _loadSecret();
+    }
   }
 
   /// A turn status line. "Your turn" becomes the orange label; every other
@@ -4623,14 +4835,34 @@ class _GameCardState extends State<GameCard> {
     );
   }
 
-  Widget _scoreRow(Map<String, dynamic> state, Color ink) {
+  /// The score line, built once for every game that keeps a score.
+  ///
+  /// Each number is its own Text pinned to LTR. A pair written as one string
+  /// ("3 : 1") gets reordered by bidi into "1 : 3" for one of the two players,
+  /// which is how the same game showed opposite scores on the two phones.
+  Widget _scoreRow(Map<String, dynamic> state, Color ink, {Color? accent}) {
     final players = List<String>.from(state['players'] as List);
     final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
     final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
+    final nameStyle = TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75));
+    final numStyle = TextStyle(fontWeight: FontWeight.w800, color: accent ?? ink);
+    Widget num(Object? v) => Text(
+          lamDigits('${v ?? 0}', context),
+          textDirection: TextDirection.ltr,
+          style: numStyle,
+        );
     return Row(
       children: [
-        Expanded(child: Text('${widget.names[_viewer] ?? ''} ${lamDigits('${scores[_viewer] ?? 0}', context)}', style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-        Expanded(child: Text('${widget.names[other] ?? ''} ${lamDigits('${scores[other] ?? 0}', context)}', textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
+        Flexible(child: Text(widget.names[_viewer] ?? '', overflow: TextOverflow.ellipsis, style: nameStyle)),
+        const SizedBox(width: 6),
+        num(scores[_viewer]),
+        Padding(padding: const EdgeInsets.symmetric(horizontal: 6), child: Text('·', style: nameStyle)),
+        num(scores[other]),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(widget.names[other] ?? '',
+              textAlign: TextAlign.end, overflow: TextOverflow.ellipsis, style: nameStyle),
+        ),
       ],
     );
   }
@@ -4638,7 +4870,7 @@ class _GameCardState extends State<GameCard> {
   Widget _endLine(Map<String, dynamic> state, Color ink, Color accent, Strings strings, String waiting) {
     final winner = state['winner'] as String?;
     if (state['over'] == true && winner != null) {
-      return Text(winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? ''}),
+      return Text(winner == _viewer ? strings('youWon') : strings('youLostSelf'),
           style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent));
     }
     return _status(state['over'] == true ? strings('tie') : waiting, style: TextStyle(fontWeight: FontWeight.w700, color: ink));
@@ -4802,7 +5034,7 @@ class _GameCardState extends State<GameCard> {
           _status(strings('gameOver'), style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent))
         else if (over)
           _status(
-            winner == _viewer ? strings('youWon') : strings('youLost', {'name': widget.names[winner] ?? ''}),
+            winner == _viewer ? strings('youWon') : strings('youLostSelf'),
             style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
           )
         else if (myTurn)
@@ -5035,7 +5267,7 @@ class _GameCardState extends State<GameCard> {
             ? strings('tie')
             : winner == _viewer
                 ? strings('youWon')
-                : strings('youLost', {'name': theirName}),
+                : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -5103,7 +5335,6 @@ class _GameCardState extends State<GameCard> {
     final over = state['over'] == true;
     final winner = state['winner'] as String?;
     final myTurn = !over && players.isNotEmpty && players[turn % players.length] == _viewer;
-    final theirName = widget.names[other] ?? '';
     final mineScore = (scores[_viewer] ?? 0) as int;
     final theirScore = (scores[other] ?? 0) as int;
 
@@ -5165,7 +5396,7 @@ class _GameCardState extends State<GameCard> {
             ? strings('tie')
             : winner == _viewer
                 ? strings('youWon')
-                : strings('youLost', {'name': theirName}),
+                : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else {
@@ -5234,20 +5465,16 @@ class _GameCardState extends State<GameCard> {
     }
     final players = List<String>.from(state['players'] as List);
     final other = players.firstWhere((p) => p != _viewer, orElse: () => players.first);
-    final scores = Map<String, dynamic>.from((state['scores'] as Map?) ?? const {});
     final picks = Map<String, dynamic>.from((state['picks'] as Map?) ?? const {});
     final winner = state['winner'] as String?;
     final last = state['last'] as Map?;
     final myPick = picks[_viewer] as String?;
-    final myName = widget.names[_viewer] ?? '';
     final theirName = widget.names[other] ?? '';
-    final myScore = (scores[_viewer] ?? 0) as int;
-    final theirScore = (scores[other] ?? 0) as int;
 
     Widget status;
     if (winner != null) {
       status = Text(
-        winner == _viewer ? strings('youWon') : strings('youLost', {'name': theirName}),
+        winner == _viewer ? strings('youWon') : strings('youLostSelf'),
         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: accent),
       );
     } else if (myPick != null) {
@@ -5275,20 +5502,7 @@ class _GameCardState extends State<GameCard> {
           ],
         ),
         const SizedBox(height: 8),
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Row(
-            children: [
-              Expanded(child: Text(myName, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-              Text(
-                '$myScore : $theirScore',
-                textDirection: TextDirection.ltr,
-                style: TextStyle(fontWeight: FontWeight.w800, color: accent),
-              ),
-              Expanded(child: Text(theirName, textAlign: TextAlign.end, style: TextStyle(fontSize: 12, color: ink.withValues(alpha: 0.75)))),
-            ],
-          ),
-        ),
+        _scoreRow(state, ink, accent: accent),
         const SizedBox(height: 10),
         status,
         if (winner == null) ...[

@@ -26,14 +26,20 @@
 -- ---------------------------------------------------------------------------
 -- Content banks (moved out of lib/game.dart)
 
-create or replace function public.game_word_bank()
-returns text[] language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_word_bank()
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select array['مدرسة','قهوة','شمس','كتاب','بحر','صديق','لعبة','قمر',
                'باب','سماء','حاسوب','شجرة','ملعب','عصفور','مفتاح','سحابة']::text[];
 $$;
 
-create or replace function public.game_wyr_questions()
-returns jsonb language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_wyr_questions()
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select '[
     ["قهوة","شاي"], ["بحر","جبل"], ["فطار","عشا"],
     ["ليل","نهار"], ["كتاب","فيلم"], ["قعدة البيت","خروجة"]
@@ -41,8 +47,11 @@ returns jsonb language sql immutable as $$
 $$;
 
 -- each question: {"q": text, "options": [4], "answer": 0..3}
-create or replace function public.game_trivia_bank()
-returns jsonb language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_trivia_bank()
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select '[
     {"q":"أكبر كوكب في المجموعة الشمسية؟","options":["المشتري","زحل","الأرض","نبتون"],"answer":0},
     {"q":"عاصمة مصر؟","options":["الإسكندرية","القاهرة","أسوان","طنطا"],"answer":1},
@@ -54,8 +63,11 @@ returns jsonb language sql immutable as $$
 $$;
 
 -- each set: [4 words], the first one is the target
-create or replace function public.game_draw_sets()
-returns jsonb language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_draw_sets()
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select '[
     ["شمس","قمر","بحر","جبل"],
     ["بيت","باب","شجرة","عربية"],
@@ -65,8 +77,11 @@ returns jsonb language sql immutable as $$
 $$;
 
 -- each set: {"target","options":[6],"forbidden","clues":[8]}
-create or replace function public.game_forbidden_sets()
-returns jsonb language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_forbidden_sets()
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select '[
     {"target":"شمس","options":["شمس","قمر","نجم","سحابة","مصباح","نار"],"forbidden":"نار",
      "clues":["نور","سما","حرارة","صيف","أصفر","فجر","ضوء","شروق"]},
@@ -78,8 +93,10 @@ returns jsonb language sql immutable as $$
 $$;
 
 -- Shuffle a jsonb array with the server's own randomness.
-create or replace function public.game_shuffle(p jsonb)
-returns jsonb language sql volatile as $$
+CREATE OR REPLACE FUNCTION public.game_shuffle(p jsonb)
+ RETURNS jsonb
+ LANGUAGE sql
+AS $$
   select coalesce(jsonb_agg(value order by random()), '[]'::jsonb) from jsonb_array_elements(p);
 $$;
 
@@ -88,32 +105,44 @@ $$;
 
 
 
-create or replace function public.game_eg_bank() returns text[]
-language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_eg_bank()
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select array['🍎|تفاحة','🚗|عربية','🌙|قمر','🐟|سمكة','☕|قهوة','📱|موبايل','🌞|شمس','🐘|فيل']
 $$;
 
-create or replace function public.game_tq_secrets() returns text[]
-language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_tq_secrets()
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select array['فيل','قمر','عربية','قهوة','كتاب']
 $$;
 
-create or replace function public.wc_norm(p_word text) returns text
-language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.wc_norm(p_word text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select translate(lower(btrim(coalesce(p_word, ''))), 'أإآؤئءىةًٌٍَُِّْـ', 'اااويايه');
 $$;
 
-create or replace function public.game_wc_seeds() returns text[]
-language sql immutable as $$
+CREATE OR REPLACE FUNCTION public.game_wc_seeds()
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE
+AS $$
   select array['قمر','وردة','بحر','شمس','كتاب','تفاح','سحاب','نهر']
 $$;
 
-create or replace function public.game_start(
-  p_conversation uuid,
-  p_kind text,
-  p_players uuid[] default null
-) returns public.games
-language plpgsql security definer set search_path = public as $$
+CREATE OR REPLACE FUNCTION public.game_start(p_conversation uuid, p_kind text, p_players uuid[] DEFAULT NULL::uuid[])
+ RETURNS games
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $$
 declare
   me uuid := auth.uid();
   v_players uuid[];
@@ -181,11 +210,11 @@ begin
                                   'turn', 0, 'over', false, 'winner', null, 'line', '[]'::jsonb);
 
   elsif p_kind = 'word' then
-    select b[1 + floor(random() * array_length(b, 1))::int] into v_word from public.game_word_bank() b;
-    v_secret := jsonb_build_object('word', v_word);
+    -- The picker types the word, the way emoji guess and twenty questions do,
+    -- so the card has a role for both players. No secret until it is typed.
     v_state := jsonb_build_object('players', v_pl, 'found', '[]'::jsonb, 'wrong', '[]'::jsonb,
                                   'maxWrong', 6, 'over', false, 'winner', null,
-                                  'wordLength', length(v_word));
+                                  'wordLength', 0, 'awaitingWord', true, 'pattern', '');
 
   elsif p_kind = 'wyr' then
     v_state := jsonb_build_object('players', v_pl, 'index', 0, 'votes', '{}'::jsonb,
@@ -237,6 +266,7 @@ begin
                                   'chain', jsonb_build_array(v_word),
                                   'used', jsonb_build_array(public.wc_norm(v_word)),
                                   'need', right(public.wc_norm(v_word), 1),
+                                  'turnStart', extract(epoch from now())::bigint,
                                   'last', null, 'loser', null, 'over', false);
 
   elsif p_kind = 'sr' then
@@ -283,9 +313,12 @@ end $$;
 -- ---------------------------------------------------------------------------
 -- Moves
 
-create or replace function public.game_move(p_game uuid, p_action jsonb)
-returns jsonb
-language plpgsql security definer set search_path = public as $$
+CREATE OR REPLACE FUNCTION public.game_move(p_game uuid, p_action jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $$
 declare
   g public.games;
   st jsonb;
@@ -304,6 +337,9 @@ declare
   v_scores jsonb;
   v_winner text;
   v_state jsonb := null;
+  v_now bigint := extract(epoch from now())::bigint;
+  v_deadline bigint;
+  v_turn_player text;
   -- memory / xo / word / draw / forbidden helpers
   v_deck int[];
   v_open int[];
@@ -337,6 +373,8 @@ declare
   v_closed int[];
   v_side text;
   v_best int;
+  v_idx int[];
+  v_pattern text;
   v_tied int;
 begin
   if me is null then
@@ -489,11 +527,27 @@ begin
       'turn', case when v_over then coalesce((st->>'turn')::int, 0)
                    else (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players) end,
       'over', v_over, 'winner', v_winner,
-      'line', coalesce(to_jsonb(v_line), '[]'::jsonb));
+      'line', coalesce(to_jsonb((select array_agg(x - 1 order by ord) from unnest(v_line) with ordinality as t(x, ord))), '[]'::jsonb));
 
   -- word ------------------------------------------------------------------
   elsif g.kind = 'word' then
-    if act <> 'letter' then raise exception 'word takes a letter'; end if;
+    if act = 'setword' then
+      if players->>0 <> me then raise exception 'only the picker sets the word'; end if;
+      if coalesce((st->>'awaitingWord')::boolean, false) is not true then
+        raise exception 'the word is already set';
+      end if;
+      v_word := btrim(coalesce(p_action->>'choice', ''));
+      if length(v_word) < 3 then raise exception 'word too short'; end if;
+      if length(v_word) > 14 then raise exception 'word too long'; end if;
+      if v_word ~ '[0-9]' or v_word !~ '^[ء-ي ]+$' then raise exception 'arabic letters only'; end if;
+      insert into public.game_secrets (game_id, owner, payload)
+      values (p_game, me::uuid, jsonb_build_object('word', v_word))
+      on conflict (game_id) do update set owner = excluded.owner, payload = excluded.payload;
+      v_state := st || jsonb_build_object('awaitingWord', false, 'wordLength', length(v_word),
+        'pattern', (select string_agg(case when c = ' ' then ' ' else '·' end, '')
+                      from regexp_split_to_table(v_word, '') c));
+    elsif act <> 'letter' then raise exception 'word takes a letter';
+    else
     if jsonb_array_length(players) < 2 or players->>1 <> me then
       raise exception 'not your turn';
     end if;
@@ -516,7 +570,12 @@ begin
       v_state := st || jsonb_build_object('wrong', v_wrong, 'over', v_over,
                                           'winner', case when v_over then players->>0 else null end);
     end if;
+    v_pattern := (select string_agg(case when c = ' ' then ' '
+                                        when v_found ? c then c else '·' end, '')
+                    from regexp_split_to_table(v_word, '') c);
+    v_state := v_state || jsonb_build_object('pattern', coalesce(v_pattern, ''));
     if v_over then v_state := v_state || jsonb_build_object('reveal', v_word); end if;
+    end if;
 
   -- wyr -------------------------------------------------------------------
   elsif g.kind = 'wyr' then
@@ -571,19 +630,28 @@ begin
                    else (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players) end,
       'scores', v_scores,
       'last', jsonb_build_object('choice', v_choice_int, 'correct', coalesce(v_correct, false),
-                                 'answer', v_answer, 'by', me),
+                                 'answer', v_answer, 'by', me,
+                                 'question', v_options->>'q',
+                                 'answerText', v_options->'options'->>v_answer,
+                                 'choiceText', v_options->'options'->>v_choice_int),
       'over', v_over, 'winner', v_winner);
 
   -- draw ------------------------------------------------------------------
   elsif g.kind = 'draw' then
     if act = 'paint' then
       if players->>0 <> me then raise exception 'only the painter paints'; end if;
-      v_int := coalesce((p_action->>'index')::int, -1);
       v_colour := coalesce((p_action->>'colour')::int, 0);
-      if v_int < 0 or v_int > 143 then raise exception 'bad cell'; end if;
+      -- One gesture sends every cell the finger crossed, so a stroke is one
+      -- call instead of one per cell. A single index still works.
+      select coalesce(array_agg(x::int), array[]::int[]) into v_idx
+        from jsonb_array_elements_text(coalesce(p_action->'cells', '[]'::jsonb)) t(x);
+      if p_action ? 'index' then v_idx := v_idx || (p_action->>'index')::int; end if;
+      if coalesce(array_length(v_idx, 1), 0) = 0 then raise exception 'bad cell'; end if;
+      if exists (select 1 from unnest(v_idx) i where i < 0 or i > 143) then raise exception 'bad cell'; end if;
       v_cells := coalesce(st->'cells', '[]'::jsonb);
-      if (v_cells->>v_int)::int = v_colour then return st; end if;
-      v_cells := jsonb_set(v_cells, array[v_int::text], to_jsonb(v_colour));
+      select jsonb_agg(case when (ord - 1) = any(v_idx) then to_jsonb(v_colour) else value end order by ord)
+        into v_cells
+        from jsonb_array_elements(v_cells) with ordinality t(value, ord);
       v_state := jsonb_set(st, '{cells}', v_cells);
     elsif act = 'guess' then
       if jsonb_array_length(players) < 2 or players->>1 <> me then raise exception 'not your turn'; end if;
@@ -753,9 +821,14 @@ begin
                                 to_jsonb(coalesce((v_scores->>(players->>1))::int, 0) + 1));
         end if;
       end if;
+      v_over := coalesce((v_scores->>(players->>0))::int, 0) >= 5
+                or coalesce((v_scores->>(players->>1))::int, 0) >= 5;
       v_winner := null;
-      if coalesce((v_scores->>(players->>0))::int, 0) >= 5 then v_winner := players->>0; end if;
-      if coalesce((v_scores->>(players->>1))::int, 0) >= 5 then v_winner := players->>1; end if;
+      if v_over then
+        if coalesce((v_scores->>(players->>0))::int, 0) < 5 then v_winner := players->>1;
+        elsif coalesce((v_scores->>(players->>1))::int, 0) < 5 then v_winner := players->>0;
+        end if;  -- both at the target in one round: nobody wins, it is a draw
+      end if;
       v_int := coalesce((st->>'round')::int, 1) + 1;
       v_state := st || jsonb_build_object(
         'scores', v_scores, 'current', v_answer, 'guesses', '{}'::jsonb, 'round', v_int,
@@ -764,7 +837,7 @@ begin
                                    'outcome', v_result,
                                    'guesses', v_picks),
         'winner', v_winner,
-        'over', v_winner is not null);
+        'over', v_over);
       update public.game_secrets
          set payload = jsonb_build_object('next', 1 + ((v_answer * 7 + v_int * 5) % 9))
        where game_id = p_game;
@@ -772,20 +845,40 @@ begin
 
   -- word chain ------------------------------------------------------------
   elsif g.kind = 'wc' then
-    if act <> 'word' then raise exception 'word chain takes a word'; end if;
-    if players->>(coalesce((st->>'turn')::int, 0)) <> me then raise exception 'not your turn'; end if;
-    v_word := public.wc_norm(coalesce(p_action->>'choice', ''));
-    if length(v_word) < 2 then raise exception 'that word is too short'; end if;
-    if coalesce(st->'used', '[]'::jsonb) ? v_word or left(v_word, 1) <> coalesce(st->>'need', '') then
-      v_state := st || jsonb_build_object('over', true, 'loser', me,
-        'last', jsonb_build_object('word', p_action->>'choice', 'by', me, 'ok', false));
+    -- 60 seconds a turn, timed by the server clock: whoever is on the clock
+    -- when the deadline passes loses, even if nobody typed anything.
+    v_turn_player := players->>(coalesce((st->>'turn')::int, 0));
+    v_deadline := coalesce((st->>'turnStart')::bigint, v_now) + 60;
+    if coalesce((st->>'over')::boolean, false) then
+      v_state := st;
+    elsif v_now >= v_deadline then
+      v_state := st || jsonb_build_object('over', true, 'reason', 'timeout',
+        'loser', v_turn_player,
+        'winner', case when v_turn_player = players->>0 then players->>1 else players->>0 end);
+    elsif act = 'timeout' then
+      -- an early nudge from a client: the turn is still live, nothing changes
+      v_state := st;
+    elsif act <> 'word' then raise exception 'word chain takes a word';
     else
-      v_state := st || jsonb_build_object(
-        'chain', coalesce(st->'chain', '[]'::jsonb) || to_jsonb(p_action->>'choice'),
-        'used', coalesce(st->'used', '[]'::jsonb) || to_jsonb(v_word),
-        'need', right(v_word, 1),
-        'turn', (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players),
-        'last', jsonb_build_object('word', p_action->>'choice', 'by', me, 'ok', true));
+      if v_turn_player <> me then raise exception 'not your turn'; end if;
+      v_word := public.wc_norm(coalesce(p_action->>'choice', ''));
+      if length(v_word) < 2 then raise exception 'that word is too short'; end if;
+      if not exists (select 1 from public.wc_words where w = v_word) then raise exception 'not a word'; end if;
+      if coalesce(st->'used', '[]'::jsonb) ? v_word or left(v_word, 1) <> coalesce(st->>'need', '') then
+        v_state := st || jsonb_build_object('over', true, 'loser', me,
+          'winner', case when players->>0 = me then players->>1 else players->>0 end,
+          'last', jsonb_build_object('word', p_action->>'choice', 'by', me, 'ok', false));
+      else
+        v_state := st || jsonb_build_object(
+          'chain', coalesce(st->'chain', '[]'::jsonb) || to_jsonb(p_action->>'choice'),
+          'used', coalesce(st->'used', '[]'::jsonb) || to_jsonb(v_word),
+          'need', right(v_word, 1),
+          'turnStart', v_now,
+          'turn', (coalesce((st->>'turn')::int, 0) + 1) % jsonb_array_length(players),
+          'last', jsonb_build_object('word', p_action->>'choice', 'by', me, 'ok', true),
+          'over', right(v_word, 1) !~ '^[ابتثجحخدذرزسشصضطظعغفقكلمنهوي]$',
+          'reason', case when right(v_word, 1) !~ '^[ابتثجحخدذرزسشصضطظعغفقكلمنهوي]$' then 'stuck' end);
+      end if;
     end if;
 
   -- story relay -----------------------------------------------------------
@@ -823,6 +916,10 @@ begin
       if coalesce((v_scores->>(players->>1))::int, 0) >= 3 then v_winner := players->>1; end if;
       v_int := coalesce((st->>'round')::int, 1) + 1;
       select b[((v_int * 7 + 3) % array_length(b, 1)) + 1] into v_word from public.game_eg_bank() b;
+      if split_part(v_word, '|', 1) = coalesce(st->>'clue', '') then
+        select b[((((v_int * 7 + 3) % array_length(b, 1)) + 1) % array_length(b, 1)) + 1]
+          into v_word from public.game_eg_bank() b;
+      end if;
       v_state := st || jsonb_build_object(
         'scores', v_scores, 'clue', split_part(v_word, '|', 1), 'guesses', '{}'::jsonb,
         'round', v_int,
@@ -925,9 +1022,12 @@ begin
 end $$;
 
 -- The app's old guessing entry point now goes through game_move.
-create or replace function public.game_guess(p_game uuid, p_choice jsonb)
-returns jsonb
-language plpgsql security definer set search_path = public as $$
+CREATE OR REPLACE FUNCTION public.game_guess(p_game uuid, p_choice jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $$
 declare
   g public.games;
 begin
@@ -963,8 +1063,11 @@ grant execute on function public.game_guess(uuid, jsonb) to authenticated;
 -- ---------------------------------------------------------------------------
 -- Board game helpers (batch 1).
 
-create or replace function public.c4_line(p_board jsonb, p_index int)
-returns int[] language plpgsql immutable as $$
+CREATE OR REPLACE FUNCTION public.c4_line(p_board jsonb, p_index integer)
+ RETURNS integer[]
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $$
 declare
   m text := coalesce(p_board->>p_index, '');
   r0 int := p_index / 7;
@@ -994,8 +1097,11 @@ begin
   return null;
 end $$;
 
-create or replace function public.db_closed(p_h jsonb, p_v jsonb, p_row int, p_col int)
-returns int[] language plpgsql immutable as $$
+CREATE OR REPLACE FUNCTION public.db_closed(p_h jsonb, p_v jsonb, p_row integer, p_col integer)
+ RETURNS integer[]
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $$
 declare
   out int[] := array[]::int[];
   dr int;

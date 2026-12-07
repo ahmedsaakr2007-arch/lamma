@@ -61,6 +61,16 @@ jobs:
       - name: Dependencies
         run: flutter pub get
 
+      - name: Read the version from pubspec
+        id: ver
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^version:[[:space:]]/{print $2; exit}' pubspec.yaml)"
+          test -n "${VERSION}"
+          echo "name=${VERSION%%+*}" >> "${GITHUB_OUTPUT}"
+          echo "code=${VERSION##*+}" >> "${GITHUB_OUTPUT}"
+          echo "pubspec version ${VERSION}: versionName ${VERSION%%+*}, versionCode ${VERSION##*+}"
+
       - name: Build the signed release APK
         env:
           LAMMA_STORE_PASSWORD: ${{ secrets.LAMMA_STORE_PASSWORD }}
@@ -68,9 +78,10 @@ jobs:
           LAMMA_KEY_PASSWORD: ${{ secrets.LAMMA_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # The version comes from pubspec.yaml and nowhere else: version: 1.0.0+4
+          # gives versionName 1.0.0 and versionCode 4. Do not pin --build-number here.
+          # A pinned number drifts from pubspec and ships the wrong build silently.
           flutter build apk --release \
-            --build-number=3 \
-            --dart-define=BUILD_NUMBER=3 \
             --target-platform android-arm64
 
       - name: Verify the APK, and record sha256 and size
@@ -91,14 +102,15 @@ jobs:
             echo "Could not read the signer certificate SHA-256 from apksigner output. Failing."
             exit 1
           fi
-          if printf '%s' "${BADGING}" | grep -q "versionCode='3'"; then VC_OK="yes"; else VC_OK="NO"; fi
+          EXPECTED_VERSION_CODE="${{ steps.ver.outputs.code }}"
+          if printf '%s' "${BADGING}" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"; then VC_OK="yes"; else VC_OK="NO"; fi
           {
             echo "### Lamma release APK"
             echo ""
             echo "| field | value |"
             echo "| --- | --- |"
             echo "| package | ${PACKAGE_LINE#package: } |"
-            echo "| versionCode is 3 | ${VC_OK} |"
+            echo "| versionCode (expected from pubspec: ${EXPECTED_VERSION_CODE}) | ${VC_OK} |"
             echo "| sha256 | ${SHA256} |"
             echo "| size (bytes) | ${SIZE} |"
             echo "| signer cert SHA-256 | ${CERT_SHA256} |"
@@ -106,7 +118,7 @@ jobs:
             echo "| commit | ${GITHUB_SHA} |"
           } >> "${GITHUB_STEP_SUMMARY}"
           if [ "${VC_OK}" != "yes" ]; then
-            echo "versionCode is not 3. Failing the run."
+            echo "The APK versionCode does not match pubspec (expected ${EXPECTED_VERSION_CODE}). Failing the run."
             exit 1
           fi
 

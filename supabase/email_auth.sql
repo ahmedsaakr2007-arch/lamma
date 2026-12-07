@@ -65,5 +65,10 @@ grant execute on function public.find_by_username(text) to authenticated;
 -- clients can never write phone_e164 (only the server can); anon writes nothing
 revoke insert, update, delete on public.profiles from anon;
 revoke insert, update on public.profiles from authenticated;
-grant insert (id, display_name) on public.profiles to authenticated;
+-- username and public_key are in the INSERT grant on purpose: the app writes
+-- both on the profile row it creates. Postgres reports a missing column
+-- privilege as a bare "permission denied for table profiles", which reads like
+-- a broken app rather than a missing grant - TEST lost exactly these two on
+-- 2026-12-07 and the sign-up page stalled on it.
+grant insert (id, display_name, username, public_key) on public.profiles to authenticated;
 grant update (display_name, avatar_url, status_text, last_seen_at, username) on public.profiles to authenticated;
