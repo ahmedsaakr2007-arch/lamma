@@ -5,11 +5,11 @@ import 'package:http/http.dart' as http;
 
 /// Build number of this app. Keep it equal to the number after "+" in
 /// pubspec.yaml (a test checks that) and raise both for every release.
-const int appBuild = 3;
+const int appBuild = 4;
 
-/// The build number this copy was compiled with. A release passes
-/// --build-number=N and --dart-define=BUILD_NUMBER=N together, so a page that
-/// was loaded before a deploy can tell that the site has moved on.
+/// The build number this copy was compiled with. It comes from appBuild above,
+/// which a test keeps equal to pubspec's version, so a page that was loaded
+/// before a deploy can tell that the site has moved on.
 const int buildNumber = int.fromEnvironment('BUILD_NUMBER', defaultValue: appBuild);
 
 /// The site that hosts the APK and version.json.
