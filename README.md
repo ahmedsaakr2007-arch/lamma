@@ -18,7 +18,7 @@ Sign-up uses a phone number plus a display name. The number is stored in interna
 | 3 | Eight games inside chats: rock-paper-scissors, memory match, X-O, word guess, would you rather, trivia, draw and guess, forbidden word | Working. Each of the eight was played to a finish between two real clients on the live web build. The Android build in Drive predates them |
 | 4 | Audio and video calls | Only an empty `calls` table. **Not started.** |
 
-Known limits: the offline queue holds unsent text only while the app stays open (nothing survives closing the app); the web build is hosted on Cloudflare Pages, which adds no badge; the APK is arm64 only and signed with the Android debug key (fine for sideloading, not for a store).
+Known limits: the offline queue holds unsent text only while the app stays open (nothing survives closing the app); the web build is hosted on Cloudflare Pages, which adds no badge; the APK is arm64 only and signed with a fixed release key that stays the same between releases.
 
 ## How it works
 
