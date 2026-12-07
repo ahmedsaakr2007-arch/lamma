@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show AuthException;
 
 import 'api.dart';
+import 'diagnostics.dart';
 import 'i18n.dart';
 import 'main.dart';
 
@@ -84,31 +85,64 @@ class _CompleteScreenState extends State<CompleteScreen> {
   final _user = TextEditingController();
   final _pass = TextEditingController();
   bool _busy = false;
+  bool _failed = false;
   ErrMsg? _error;
 
   Future<void> _save() async {
-    final state = AppScope.of(context);
-    final username = _user.text.trim().toLowerCase();
-    if (_name.text.trim().isEmpty) return setState(() => _error = ErrMsg('missingName'));
-    if (!usernamePattern.hasMatch(username)) return setState(() => _error = ErrMsg('badUsername'));
-    if (_pass.text.length < 8) return setState(() => _error = ErrMsg('shortPassword'));
+    LamLog.instance.record('ui', 'complete.save.enter');
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      final ok = await state.api.completeAccount(name: _name.text, username: username, password: _pass.text);
+      final state = AppScope.of(context);
+      final name = _name.text.trim();
+      final username = _user.text.trim().toLowerCase();
+      if (name.isEmpty) {
+        setState(() => _error = ErrMsg('missingName'));
+        return;
+      }
+      if (!usernamePattern.hasMatch(username)) {
+        setState(() => _error = ErrMsg('badUsername'));
+        return;
+      }
+      if (_pass.text.length < 8) {
+        setState(() => _error = ErrMsg('shortPassword'));
+        return;
+      }
+      LamLog.instance.record('ui', 'complete.save.valid');
+      final ok = await state.api.completeAccount(name: name, username: username, password: _pass.text);
+      LamLog.instance.record('ui', 'complete.save.result $ok');
       if (!ok) {
         if (mounted) setState(() => _error = ErrMsg('usernameTaken'));
         return;
       }
       await state.refreshProfile();
     } on AuthException catch (e) {
-      if (mounted) setState(() => _error = ErrMsg(e.code == 'weak_password' ? 'shortPassword' : 'loadFailed'));
-    } catch (_) {
-      if (mounted) setState(() => _error = ErrMsg('loadFailed'));
+      LamLog.instance.record('ui', 'complete.save.auth $e');
+      if (mounted) {
+        setState(() {
+          final same = e.code == 'same_password';
+          _error = ErrMsg(e.code == 'weak_password'
+              ? 'shortPassword'
+              : same
+                  ? 'samePassword'
+                  : 'saveFailed');
+          _failed = e.code != 'weak_password' && !same;
+        });
+      }
+    } catch (e, st) {
+      LamLog.instance.record('ui', e, st);
+      if (mounted) {
+        setState(() {
+          _error = ErrMsg('saveFailed');
+          _failed = true;
+        });
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
+      LamLog.instance.record('ui', 'complete.save.done');
     }
   }
 
@@ -156,7 +190,15 @@ class _CompleteScreenState extends State<CompleteScreen> {
         Text(_error!.text(strings), style: TextStyle(color: theme.colorScheme.error)),
       ],
       const SizedBox(height: 18),
-      FilledButton(onPressed: _busy ? null : _save, child: _busyChild(_busy, strings('createAccount'))),
+      FilledButton(
+        onPressed: _busy
+            ? null
+            : () {
+                LamLog.instance.record('ui', 'complete.save.button');
+                _save();
+              },
+        child: _busyChild(_busy, _failed ? strings('retry') : strings('createAccount')),
+      ),
       TextButton(onPressed: () => state.signOut(), child: Text(strings('signOut'))),
     ]);
   }
@@ -283,7 +325,7 @@ class _EmailStepScreenState extends State<EmailStepScreen> {
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _error = ErrMsg('loadFailed'));
+      if (mounted) setState(() => _error = ErrMsg('saveFailed'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
