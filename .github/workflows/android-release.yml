@@ -78,8 +78,8 @@ jobs:
           LAMMA_KEY_PASSWORD: ${{ secrets.LAMMA_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          # The version comes from pubspec.yaml and nowhere else: version: 1.0.0+4
-          # gives versionName 1.0.0 and versionCode 4. Do not pin --build-number here.
+          # The version comes from pubspec.yaml and nowhere else: version: 1.0.0+N
+          # gives versionName 1.0.0 and versionCode N. Do not pin --build-number here.
           # A pinned number drifts from pubspec and ships the wrong build silently.
           flutter build apk --release \
             --target-platform android-arm64

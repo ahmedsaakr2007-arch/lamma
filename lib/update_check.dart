@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 
 /// Build number of this app. Keep it equal to the number after "+" in
 /// pubspec.yaml (a test checks that) and raise both for every release.
-const int appBuild = 4;
+const int appBuild = 5;
 
 /// The build number this copy was compiled with. It comes from appBuild above,
 /// which a test keeps equal to pubspec's version, so a page that was loaded

@@ -13,7 +13,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:record/record.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' show AuthState, AuthChangeEvent, AuthException;
+import 'package:supabase_flutter/supabase_flutter.dart' show AuthState, AuthChangeEvent, AuthException, PostgrestException;
+import 'package:flutter/semantics.dart' show SemanticsService;
 
 import 'api.dart';
 import 'diagnostics.dart';
@@ -21,6 +22,8 @@ import 'local_copy.dart';
 import 'legacy_auth.dart';
 import 'ios_info.dart' if (dart.library.html) 'ios_info_web.dart';
 import 'e2e.dart' show passphraseOk;
+import 'e2e_session.dart' show E2eeNotReady;
+import 'outbox.dart';
 import 'secure_screen.dart';
 import 'e2e_ui.dart';
 import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationError;
@@ -33,6 +36,7 @@ import 'update_check.dart';
 import 'update_bar.dart';
 import 'reload_stub.dart' if (dart.library.html) 'reload_web.dart';
 import 'account_flow.dart';
+import 'help_ui.dart';
 
 /// Mouse drags should scroll lists too, not only touch: on the web build a
 /// person with a mouse otherwise cannot scroll a long list.
@@ -1559,7 +1563,10 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _presence;
   StreamSubscription? _sub;
   bool _sentTyping = false;
-  final List<String> _pending = [];
+  /// Messages the server has not accepted, oldest first. Kept in the sealed
+  /// outbox as well, so leaving the chat or reloading does not lose them.
+  List<OutboxItem> _pending = [];
+  SealedOutbox? _outbox;
   Map<String, int> _reads = {};
   bool _isGroup = false;
   bool _pinned = false;
@@ -2215,6 +2222,79 @@ class _ChatScreenState extends State<ChatScreen> {
       _closedAt = chat?.closedAt;
     });
     if (messages.isNotEmpty) await api.markRead(widget.conversationId, messages.last.id);
+    await _loadOutbox();
+  }
+
+  /// The sealed queue for the signed-in account. One queue per account, and
+  /// every message in it is sealed before it touches storage.
+  SealedOutbox _makeOutbox() {
+    final api = AppScope.of(context).api;
+    final keys = SecureKeyStore();
+    final account = api.userId ?? '';
+    return SealedOutbox(KeyStoreOutboxBackend(keys, account: account), keys, account: account);
+  }
+
+  List<OutboxItem> _mine(List<OutboxItem> all) =>
+      all.where((i) => i.conversationId == widget.conversationId).toList();
+
+  /// Reads back this conversation's unsent messages. A queue that could not be
+  /// opened is said out loud once, in the same words as a message that was
+  /// refused, rather than dropped in silence.
+  Future<void> _loadOutbox() async {
+    final box = _outbox ??= _makeOutbox();
+    final all = await box.load();
+    if (!mounted) return;
+    setState(() => _pending = _mine(all));
+    if (box.takeLostNotice()) _announce(AppScope.of(context).strings('msgNotSentAnnounce'));
+  }
+
+  /// Screen-reader announcement. The eye has the bubble; this is for the person
+  /// who cannot see it change.
+  void _announce(String text) {
+    if (!mounted) return;
+    unawaited(SemanticsService.sendAnnouncement(View.of(context), text, Directionality.of(context)));
+  }
+
+  /// Which of the two states a failed send belongs in. The server answering
+  /// with a refusal is final; no answer at all, a busy server, a rate limit or
+  /// keys that have not loaded yet are worth another try.
+  OutboxState _failureState(Object e) {
+    if (e is RateLimited) return stateForFailure(rateLimited: true);
+    if (e is E2eeNotReady) return stateForFailure(cannotEncrypt: true);
+    if (e is PostgrestException) {
+      // An expired token is refreshed on its own, so it keeps trying.
+      if (e.code == 'PGRST301' || e.code == 'PGRST302') return OutboxState.retrying;
+      return OutboxState.notSent;
+    }
+    return stateForFailure(); // nothing came back: offline or a timeout
+  }
+
+  /// Puts a message that failed into the durable queue and redraws it.
+  Future<void> _queueFailed(String text, int? replyTo, Object error) async {
+    final box = _outbox ??= _makeOutbox();
+    final state = _failureState(error);
+    final queued = OutboxItem(
+      id: box.newId(),
+      conversationId: widget.conversationId,
+      text: text,
+      replyTo: replyTo,
+      state: state,
+      createdAt: DateTime.now(),
+    );
+    final all = await box.add(queued);
+    if (!mounted) return;
+    setState(() => _pending = _mine(all));
+    if (state == OutboxState.notSent) _announce(AppScope.of(context).strings('msgNotSentAnnounce'));
+  }
+
+  /// The person asked for this one to go again.
+  Future<void> _resendItem(OutboxItem item) async {
+    final box = _outbox;
+    if (box == null) return;
+    final all = await box.retry(item.id);
+    if (!mounted) return;
+    setState(() => _pending = _mine(all));
+    await _flushPending();
   }
 
   String _me = '';
@@ -2230,9 +2310,18 @@ class _ChatScreenState extends State<ChatScreen> {
     _input.clear();
     final replyId = _replyTo?.id;
     if (_replyTo != null) setState(() => _replyTo = null);
-    // Offline queue: keep the text and retry until the server accepts it.
+    // Anything already queued goes first, so order is kept.
     if (replyId == null && _pending.isNotEmpty) {
-      setState(() => _pending.add(text));
+      final box = _outbox ??= _makeOutbox();
+      final queued = OutboxItem(
+        id: box.newId(),
+        conversationId: widget.conversationId,
+        text: text,
+        state: OutboxState.retrying,
+        createdAt: DateTime.now(),
+      );
+      final all = await box.add(queued);
+      if (mounted) setState(() => _pending = _mine(all));
       await _flushPending();
       return;
     }
@@ -2245,7 +2334,7 @@ class _ChatScreenState extends State<ChatScreen> {
         // The server named its own wait: say the number instead of "failed".
         _snack(AppScope.of(context).strings.rateLimitedText(e.seconds));
       }
-      if (mounted) setState(() => _pending.add(text));
+      await _queueFailed(text, replyId, e);
     }
     try {
       await api.setTyping(widget.conversationId, false);
@@ -2256,20 +2345,37 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _flushing = false;
 
   Future<void> _flushPending() async {
-    if (_flushing || _pending.isEmpty || !mounted) return;
+    if (_flushing || !mounted) return;
+    final box = _outbox;
+    if (box == null) return;
+    if (!_pending.any((i) => i.state == OutboxState.retrying)) return;
     _flushing = true;
     final api = AppScope.of(context).api;
     try {
-      while (_pending.isNotEmpty) {
-        await api.sendText(widget.conversationId, _pending.first);
-        if (!mounted) return;
-        setState(() => _pending.removeAt(0));
+      while (true) {
+        final next = _pending.where((i) => i.state == OutboxState.retrying).toList();
+        if (next.isEmpty || !mounted) break;
+        final item = next.first;
+        try {
+          await api.sendText(widget.conversationId, item.text, replyTo: item.replyTo);
+          final all = await box.remove(item.id);
+          if (!mounted) return;
+          setState(() => _pending = _mine(all));
+        } catch (e, st) {
+          LamLog.instance.record('ui', e, st);
+          api.noteIfRateLimited(e);
+          if (_failureState(e) == OutboxState.notSent) {
+            // A refusal a retry cannot fix: stop the loop, say so out loud and
+            // wait for the person to ask again.
+            final all = await box.markNotSent(item.id);
+            if (!mounted) return;
+            setState(() => _pending = _mine(all));
+            _announce(AppScope.of(context).strings('msgNotSentAnnounce'));
+          }
+          // Still offline or still cooling down: the next tick tries again.
+          break;
+        }
       }
-    } catch (e, st) {
-      LamLog.instance.record('ui', e, st);
-      api.noteIfRateLimited(e);
-      // Still offline or still cooling down: the text stays queued and the
-      // next tick waits for the server's own interval before it tries again.
     } finally {
       _flushing = false;
     }
@@ -2519,22 +2625,77 @@ class _ChatScreenState extends State<ChatScreen> {
                         itemCount: shown.length + _pending.length,
                         itemBuilder: (context, index) {
                           if (index >= shown.length) {
+                            final item = _pending[index - shown.length];
+                            final notSent = item.state == OutboxState.notSent;
                             return Align(
                               alignment: AlignmentDirectional.centerEnd,
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(vertical: 3),
-                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                                decoration: BoxDecoration(
-                                  color: palette.accent.withValues(alpha: 0.55),
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Flexible(child: Text(_pending[index - shown.length], style: const TextStyle(color: Colors.white))),
-                                    const SizedBox(width: 8),
-                                    const Icon(Icons.schedule, size: 14, color: Colors.white),
-                                  ],
+                              child: Semantics(
+                                // Announced when it changes, and readable as a whole.
+                                liveRegion: notSent,
+                                label: notSent ? '${item.text}. ${strings('msgNotSent')}' : null,
+                                child: Container(
+                                  margin: const EdgeInsets.symmetric(vertical: 3),
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  decoration: BoxDecoration(
+                                    // A bubble on its way and one the server refused must not
+                                    // look the same: the dimmer fill plus the words below.
+                                    color: palette.accent.withValues(alpha: notSent ? 0.28 : 0.55),
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Flexible(child: Text(item.text, style: const TextStyle(color: Colors.white))),
+                                          const SizedBox(width: 8),
+                                          Icon(notSent ? Icons.error_outline_rounded : Icons.schedule, size: 14, color: Colors.white),
+                                        ],
+                                      ),
+                                      if (notSent)
+                                        Padding(
+                                          padding: const EdgeInsets.only(top: 4),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(strings('msgNotSent'), style: const TextStyle(color: Colors.white, fontSize: 12)),
+                                              const SizedBox(width: 10),
+                                              // A real button, so it can be found and activated
+                                              // without seeing it.
+                                              Semantics(
+                                                button: true,
+                                                child: InkWell(
+                                                  onTap: () => _resendItem(item),
+                                                  borderRadius: BorderRadius.circular(20),
+                                                  child: Container(
+                                                    padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 10),
+                                                    decoration: BoxDecoration(
+                                                      // A control, not a label: the refused words stay
+                                                      // plain so the eye can see which one it can press.
+                                                      color: Colors.white.withValues(alpha: 0.22),
+                                                      borderRadius: BorderRadius.circular(20),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        const Icon(Icons.refresh_rounded, size: 13, color: Colors.white),
+                                                        const SizedBox(width: 4),
+                                                        Text(
+                                                          strings('msgResend'),
+                                                          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             );
@@ -3221,6 +3382,11 @@ class SettingsScreen extends StatelessWidget {
           ListTile(
             title: Text(strings('about')),
             subtitle: Text(strings('aboutBody')),
+          ),
+          ListTile(
+            leading: const Icon(Icons.help_outline),
+            title: Text(strings('helpSettings')),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const HelpScreen())),
           ),
           if (!kIsWeb) ...[
             const Divider(),
