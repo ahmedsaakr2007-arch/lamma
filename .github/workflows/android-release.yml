@@ -34,7 +34,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.1'
+          flutter-version: '3.50.2'
           channel: stable
           cache: true
 
@@ -121,7 +121,7 @@ jobs:
             echo "| sha256 | ${SHA256} |"
             echo "| size (bytes) | ${SIZE} |"
             echo "| signer cert SHA-256 | ${CERT_SHA256} |"
-            echo "| Flutter | 3.50.1 (pinned) |"
+            echo "| Flutter | 3.50.2 (pinned) |"
             echo "| commit | ${GITHUB_SHA} |"
           } >> "${GITHUB_STEP_SUMMARY}"
           if [ "${VC_OK}" != "yes" ]; then
