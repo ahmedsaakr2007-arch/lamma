@@ -20,28 +20,36 @@ import 'e2e.dart' show envelopePrefix;
 import 'e2e_session.dart';
 import 'local_copy.dart';
 import 'diagnostics.dart';
+import 'env_guard.dart';
 
-/// Which project this build talks to. The defaults are the live project, so a
-/// plain `flutter build` behaves exactly as it always has. A test build points
-/// at the test project with --dart-define, which keeps one source of truth and
-/// stops a copy of the tree from carrying its own hardcoded database.
+/// Which project this build talks to comes from --dart-define with no
+/// defaults; the values and their compile-time guard are in env_guard.dart, so
+/// a copy of the tree carries no hardcoded database of its own.
 ///
-/// A deploy that means to hit the test project must pass both defines, and the
-/// served bundle is checked for the project ref before anyone signs in: a build
-/// that silently fell back to these defaults would talk to live.
-const supabaseUrl = String.fromEnvironment(
-  'SUPABASE_URL',
-  defaultValue: 'https://ihrpcuwryvsozqrgzvsf.supabase.co',
-);
-const supabaseAnonKey = String.fromEnvironment(
-  'SUPABASE_ANON_KEY',
-  defaultValue: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlocnBjdXdyeXZzb3pxcmd6dnNmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyMTkyMTUsImV4cCI6MjExMTc5NTIxNX0.tqoGY_W31ovjWbV0Y5cJVPC56eG3MV17-slTAMztGu4',
-);
+/// A deploy must pass both defines; the values and their compile-time guard
+/// live in env_guard.dart, and the served bundle is checked for the project ref
+/// before anyone signs in.
 
 /// Largest attachment the free storage plan will take per file.
 const maxAttachmentBytes = 25 * 1024 * 1024;
 
 Future<void> initServer() async {
+  // Referenced so nothing can tree-shake the compile-time guard away.
+  envGuard;
+  // Second line of defence: if the compile-time guard ever stops failing the
+  // build, refuse to connect rather than fall back to any project.
+  final missing = <String>[
+    if (supabaseUrl.isEmpty) 'SUPABASE_URL',
+    if (supabaseAnonKey.isEmpty) 'SUPABASE_ANON_KEY',
+  ];
+  if (missing.isNotEmpty) {
+    throw StateError(
+      'No Supabase environment declared: ${missing.join(' and ')} '
+      '${missing.length == 1 ? 'is' : 'are'} missing. '
+      'Pass --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co and '
+      '--dart-define=SUPABASE_ANON_KEY=<that project anon key>.',
+    );
+  }
   await Supabase.initialize(url: supabaseUrl, anonKey: supabaseAnonKey);
 }
 

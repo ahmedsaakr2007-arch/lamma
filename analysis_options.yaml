@@ -11,6 +11,12 @@ include: package:flutter_lints/flutter.yaml
 
 analyzer:
   exclude:
+    # lib/env_guard.dart holds the compile-time guard on the build's
+    # --dart-define values. The analyzer has no defines, so it can never
+    # evaluate that const and would report it as an error on every run;
+    # excluding it keeps the gate honest instead of permanently red. dart2js
+    # still evaluates it in the build, which is where it has to bite.
+    - lib/env_guard.dart
     - build/**
     - android/**
     - web/**

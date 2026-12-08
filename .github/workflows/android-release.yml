@@ -76,13 +76,20 @@ jobs:
           LAMMA_STORE_PASSWORD: ${{ secrets.LAMMA_STORE_PASSWORD }}
           LAMMA_KEY_ALIAS: ${{ secrets.LAMMA_KEY_ALIAS }}
           LAMMA_KEY_PASSWORD: ${{ secrets.LAMMA_KEY_PASSWORD }}
+          # The environment this build talks to. The app carries no default, so a
+          # build without both values does not compile. These are the live project;
+          # the anon key is public by design and already in the repository.
+          SUPABASE_URL: https://ihrpcuwryvsozqrgzvsf.supabase.co
+          SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlocnBjdXdyeXZzb3pxcmd6dnNmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyMTkyMTUsImV4cCI6MjExMTc5NTIxNX0.tqoGY_W31ovjWbV0Y5cJVPC56eG3MV17-slTAMztGu4
         run: |
           set -euo pipefail
           # The version comes from pubspec.yaml and nowhere else: version: 1.0.0+N
           # gives versionName 1.0.0 and versionCode N. Do not pin --build-number here.
           # A pinned number drifts from pubspec and ships the wrong build silently.
           flutter build apk --release \
-            --target-platform android-arm64
+            --target-platform android-arm64 \
+            --dart-define=SUPABASE_URL="${SUPABASE_URL}" \
+            --dart-define=SUPABASE_ANON_KEY="${SUPABASE_ANON_KEY}"
 
       - name: Verify the APK, and record sha256 and size
         run: |

@@ -12,6 +12,11 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The app carries no default environment, so analyze and test need the same
+    # defines a build needs. These are the live project, as before this change.
+    env:
+      SUPABASE_URL: https://ihrpcuwryvsozqrgzvsf.supabase.co
+      SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlocnBjdXdyeXZzb3pxcmd6dnNmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyMTkyMTUsImV4cCI6MjExMTc5NTIxNX0.tqoGY_W31ovjWbV0Y5cJVPC56eG3MV17-slTAMztGu4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -25,4 +30,4 @@ jobs:
       - run: flutter pub get
       - run: flutter --version
       - run: flutter analyze --no-fatal-infos
-      - run: flutter test
+      - run: flutter test --dart-define=SUPABASE_URL="${SUPABASE_URL}" --dart-define=SUPABASE_ANON_KEY="${SUPABASE_ANON_KEY}"

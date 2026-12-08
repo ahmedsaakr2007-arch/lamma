@@ -1,14 +1,21 @@
 """End-to-end check of the Lamma server (Supabase) with three real accounts.
 
-Run:  python3 test/server_e2e.py
-Reads the project URL and public anon key from lib/api.dart, signs up three
-throw-away accounts, then checks direct chat and group visibility rules.
+Run:  SUPABASE_URL=... SUPABASE_ANON_KEY=... python3 test/server_e2e.py
+Reads the project URL and public anon key from the environment, the same two
+values a build gets from --dart-define, signs up three throw-away accounts, then
+checks direct chat and group visibility rules.
 """
-import json, re, sys, time, urllib.request, urllib.error
+import json, os, sys, time, urllib.request, urllib.error
 
-src = open("lib/api.dart", encoding="utf-8").read()
-URL = re.search(r"supabaseUrl\s*=\s*'([^']+)'", src).group(1)
-KEY = re.search(r"supabaseAnonKey\s*=\s*'([^']+)'", src).group(1)
+URL = os.environ.get("SUPABASE_URL", "")
+KEY = os.environ.get("SUPABASE_ANON_KEY", "")
+if not URL or not KEY:
+    sys.exit(
+        "Set SUPABASE_URL and SUPABASE_ANON_KEY first. They are the same two values "
+        "a build takes from --dart-define, for example:\n"
+        "  SUPABASE_URL=https://<project-ref>.supabase.co SUPABASE_ANON_KEY=<anon key> \\\n"
+        "  python3 test/server_e2e.py"
+    )
 
 
 def call(method, path, body=None, token=None, prefer=None):

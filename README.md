@@ -60,19 +60,29 @@ Drawing and the forbidden word are tap-only: the drawing board takes taps on a g
 
 ```
 flutter pub get
-flutter run -d chrome          # or an Android device
-flutter build web --release
-flutter build apk --release --target-platform android-arm64
+flutter run -d chrome \
+  --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=<that project's anon key>
+flutter build web --release \
+  --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=<that project's anon key>
+flutter build apk --release --target-platform android-arm64 \
+  --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=<that project's anon key>
 ```
+
+There is no default environment: a build without both defines does not compile, so
+nobody ends up on a database they did not choose. The live values are the ones in
+`.github/workflows/android-release.yml`; a test build passes the test project's pair.
 
 Sign-in is the form on the first screen: phone number and password. The web build no longer accepts a phone and password in the address bar; that shortcut existed for the screenshot tests and was removed because a password in a URL can end up in logs.
 
-To use your own backend: create a free Supabase project, run `supabase/schema.sql` in its SQL editor, turn off email confirmation (Auth settings), and put your project URL and anon key in `lib/api.dart`. The anon key is a public client key by design; the service key is never in this repository.
+To use your own backend: create a free Supabase project, run `supabase/schema.sql` in its SQL editor, turn off email confirmation (Auth settings), and pass its URL and anon key as the two `--dart-define` values above. The anon key is a public client key by design; the service key is never in this repository.
 
 ## Tests
 
-- `flutter test` runs 57 unit tests: phone-number normalisation, login email, the rules of all eight games (including that every word in the word bank can be typed on the letter board), and the Arabic/English strings.
-- `python3 test/server_e2e.py` signs up three throw-away accounts and checks 25 rules against the real server: direct chat send and read, non-members cannot read or send, nobody can send as someone else, a 3-member group where everyone sees everyone's messages, nobody can rewrite or move someone else's message, and storage folders that only members can use.
+- `flutter test` runs 140 unit tests: phone-number normalisation, login email, the rules of all eight games (including that every word in the word bank can be typed on the letter board), and the Arabic/English strings.
+- `SUPABASE_URL=... SUPABASE_ANON_KEY=... python3 test/server_e2e.py` signs up three throw-away accounts and checks 25 rules against the real server: direct chat send and read, non-members cannot read or send, nobody can send as someone else, a 3-member group where everyone sees everyone's messages, nobody can rewrite or move someone else's message, and storage folders that only members can use.
 - `flutter analyze` reports no errors or warnings (some deprecation notes from newer Flutter versions remain).
 
 ## Layout

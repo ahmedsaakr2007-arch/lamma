@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lamma/local_copy.dart' show MemoryKeyStore;
 import 'package:lamma/outbox.dart';
