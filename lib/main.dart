@@ -22,7 +22,7 @@ import 'local_copy.dart';
 import 'legacy_auth.dart';
 import 'ios_info.dart' if (dart.library.html) 'ios_info_web.dart';
 import 'e2e.dart' show passphraseOk;
-import 'e2e_session.dart' show E2eeNotReady;
+import 'e2e_session.dart' show E2eeNotReady, E2eeState;
 import 'outbox.dart';
 import 'secure_screen.dart';
 import 'e2e_ui.dart';
@@ -1376,7 +1376,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              isolateBidi(chat.last == null ? '' : messageSnippet(chat.last!, strings)),
+                              isolateBidi(chat.last == null ? '' : listSnippet(chat.last!, strings)),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(fontSize: 14, color: quiet),
@@ -1538,6 +1538,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
 // ---------------------------------------------------------------- conversation
 
+/// The chat list's preview line. A message the list cannot open yet shows a
+/// neutral word instead of the chat's "locked, waiting for the key" line: the
+/// chat opens that same message with the key it already holds, so a row
+/// claiming a lock the chat does not have reads as messages that are gone.
+String listSnippet(ChatMessage m, Strings strings) =>
+    m.locked ? strings('lockedPreview') : messageSnippet(m, strings);
+
 /// One line that says what a message is, in the reader's language. The chat
 /// list and the reply preview both use this, so a media or game message can
 /// never fall back to its raw English kind.
@@ -1622,6 +1629,11 @@ class _ChatScreenState extends State<ChatScreen> {
   int _lastPending = 0;
   Timer? _flush;
   bool _uploading = false;
+
+  /// Whether this device holds the identity it needs to seal a message. Until
+  /// it does, the composer sends nothing: a send would fail on the device and
+  /// the text would sit in the outbox with no explanation on this screen.
+  bool _e2eeReady = false;
   static const stickerCodes = ['1f600', '1f602', '1f60d', '1f60e', '1f970', '1f62d', '1f621', '1f631', '1f914', '1f973', '1f44d', '1f44f', '1f64f', '1f4aa', '2764_fe0f', '1f525', '1f389', '1f381', '1f31f', '1f355'];
 
   /// A plain emoji set for the composer panel. Emoji are typed into the
@@ -1756,6 +1768,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final strings = AppScope.of(context).strings;
     final api = AppScope.of(context).api;
     if (!_recording) {
+      if (!_e2eeReady) {
+        await _unlock();
+        return;
+      }
       if (!await _recorder.hasPermission()) {
         _snack(strings('micDenied'));
         return;
@@ -1802,6 +1818,10 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _attach() async {
     final strings = AppScope.of(context).strings;
     final api = AppScope.of(context).api;
+    if (!_e2eeReady) {
+      await _unlock();
+      return;
+    }
     final picked = await FilePicker.pickFiles();
     if (picked.isEmpty || !mounted) return;
     final file = picked.first;
@@ -2079,6 +2099,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _flush = Timer.periodic(const Duration(seconds: 3), (_) => _flushPending());
     _scroll.addListener(_onScrollNearTop);
     _boot();
+    _gate();
     _presence = Timer.periodic(const Duration(seconds: 5), (_) async {
       try {
         if (!mounted) return;
@@ -2126,6 +2147,43 @@ class _ChatScreenState extends State<ChatScreen> {
   /// First page, then the live subscription. Subscribing after the first page
   /// is what makes the window possible: the stream starts at the oldest id we
   /// actually loaded instead of at the beginning of the conversation.
+  /// The same gate the chat list raises. A chat can be reached without passing
+  /// the list (a fast tap before the list's dialog paints, or a link straight
+  /// into a chat), so the screen that owns the composer asks too.
+  Future<void> _gate() async {
+    final state = AppScope.of(context);
+    try {
+      final st = await state.api.e2ee.init();
+      if (!mounted) return;
+      setState(() => _e2eeReady = state.api.e2ee.ready);
+      if (st == E2eeState.ready || st == E2eeState.unknown) return;
+      await runE2eeGate(context, state.api, state.strings);
+      if (!mounted) return;
+      final ready = state.api.e2ee.ready;
+      setState(() => _e2eeReady = ready);
+      if (ready) {
+        await state.api.e2ee.ensureKeys(widget.conversationId);
+        await _load();
+      }
+    } catch (e, st) { LamLog.instance.record('ui', e, st); }
+  }
+
+  /// The lock on the composer: asks for the passphrase, then lets the person
+  /// carry on in the same chat.
+  Future<void> _unlock() async {
+    final state = AppScope.of(context);
+    await runE2eeGate(context, state.api, state.strings);
+    if (!mounted) return;
+    final ready = state.api.e2ee.ready;
+    setState(() => _e2eeReady = ready);
+    if (ready) {
+      try {
+        await state.api.e2ee.ensureKeys(widget.conversationId);
+        await _load();
+      } catch (e, st) { LamLog.instance.record('ui', e, st); }
+    }
+  }
+
   Future<void> _boot() async {
     await _load();
     if (!mounted) return;
@@ -2330,6 +2388,12 @@ class _ChatScreenState extends State<ChatScreen> {
     final text = _input.text.trim();
     if (text.isEmpty) return;
     final api = AppScope.of(context).api;
+    if (!_e2eeReady) {
+      // Nothing would leave the device: ask for the passphrase instead of
+      // queueing a message that can never be sent.
+      await _unlock();
+      return;
+    }
     _input.clear();
     final replyId = _replyTo?.id;
     if (_replyTo != null) setState(() => _replyTo = null);
@@ -2857,7 +2921,14 @@ class _ChatScreenState extends State<ChatScreen> {
                     tooltip: strings(_recording ? 'stopRecording' : 'voiceNote'),
                   ),
                   const SizedBox(width: 4),
-                  IconButton.filled(onPressed: _send, icon: const Icon(Icons.send), tooltip: strings('send')),
+                  if (_e2eeReady)
+                    IconButton.filled(onPressed: _send, icon: const Icon(Icons.send), tooltip: strings('send'))
+                  else
+                    IconButton.filled(
+                      onPressed: _unlock,
+                      icon: const Icon(Icons.lock_outline),
+                      tooltip: strings('e2eLockedSend'),
+                    ),
                 ],
               ),
             ),
