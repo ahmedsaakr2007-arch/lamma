@@ -13,7 +13,7 @@ const int appBuild = 5;
 const int buildNumber = int.fromEnvironment('BUILD_NUMBER', defaultValue: appBuild);
 
 /// The site that hosts the APK and version.json.
-const String siteUrl = String.fromEnvironment('LAMMA_SITE', defaultValue: 'https://lamma-chat-3ny.pages.dev');
+const String siteUrl = String.fromEnvironment('LAMMA_SITE', defaultValue: 'https://getlamma.netlify.app');
 
 class UpdateInfo {
   const UpdateInfo(this.build, this.url, {this.minBuild});

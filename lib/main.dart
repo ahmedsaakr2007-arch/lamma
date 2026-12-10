@@ -998,7 +998,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final profile = await state.api.findByUsername(phone);
     if (!mounted) return;
     if (profile == null) {
-      final link = 'https://lamma-chat-3ny.pages.dev';
+      final link = 'https://getlamma.netlify.app';
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
@@ -1055,7 +1055,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final profile = await state.api.findByUsername(username);
     if (!mounted) return;
     if (profile == null) {
-      final link = 'https://lamma-chat-3ny.pages.dev';
+      final link = 'https://getlamma.netlify.app';
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
@@ -1137,6 +1137,22 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _say(String text) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// Height of the "Powered by Netlify" badge the free plan injects at the
+  /// bottom right, in the one case where it can cover the tab bar: the web
+  /// build served from that host on a screen narrow enough for the bar to run
+  /// under it. Zero everywhere else.
+  double _badgeSpace(BuildContext context) {
+    if (!kIsWeb) return 0;
+    final String host;
+    try {
+      host = Uri.base.host;
+    } catch (_) {
+      return 0;
+    }
+    if (host != 'getlamma.netlify.app' && !host.endsWith('.netlify.app')) return 0;
+    return MediaQuery.sizeOf(context).width < 1100 ? 64 : 0;
   }
 
   Widget _tabItem(int index, IconData icon, String label, Color active, Color quiet) {
@@ -1463,18 +1479,25 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
-      bottomNavigationBar: Container(
-        decoration: BoxDecoration(color: scheme.surface, border: Border(top: BorderSide(color: border))),
-        child: SafeArea(
-          top: false,
-          child: SizedBox(
-            height: 58,
-            child: Row(
-              children: [
-                _tabItem(0, Icons.chat_bubble, strings('chatsTab'), palette.emphasis, quiet),
-                _tabItem(1, Icons.sports_esports, strings('games'), palette.emphasis, quiet),
-                _tabItem(2, Icons.settings, strings('settings'), palette.emphasis, quiet),
-              ],
+      // The free Netlify plan pins a "Powered by Netlify" badge to the bottom
+      // right of the page. At phone width it sits on top of the tab bar, so on
+      // that host the bar keeps clear of it; everywhere else the bar is
+      // unchanged and the tabs keep their place.
+      bottomNavigationBar: Padding(
+        padding: EdgeInsets.only(bottom: _badgeSpace(context)),
+        child: Container(
+          decoration: BoxDecoration(color: scheme.surface, border: Border(top: BorderSide(color: border))),
+          child: SafeArea(
+            top: false,
+            child: SizedBox(
+              height: 58,
+              child: Row(
+                children: [
+                  _tabItem(0, Icons.chat_bubble, strings('chatsTab'), palette.emphasis, quiet),
+                  _tabItem(1, Icons.sports_esports, strings('games'), palette.emphasis, quiet),
+                  _tabItem(2, Icons.settings, strings('settings'), palette.emphasis, quiet),
+                ],
+              ),
             ),
           ),
         ),

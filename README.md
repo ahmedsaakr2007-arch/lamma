@@ -2,7 +2,7 @@
 
 A WhatsApp-style chat app for a class of friends, with eight games played inside the conversation. Arabic first with full right-to-left layout, English second. One Flutter codebase builds the Android app and the web app. Messages travel between different phones through a hosted Supabase project (free plan).
 
-Live web app: https://lamma-chat-3ny.pages.dev
+Live web app: https://getlamma.netlify.app (the same build also answers at https://lamma-chat-3ny.pages.dev)
 There are no published demo accounts: create your own on the sign-up screen with any phone number and a password of six characters or more.
 
 ## Important: numbers are typed, not verified
