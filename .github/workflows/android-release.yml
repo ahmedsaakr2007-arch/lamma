@@ -10,6 +10,15 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      source_tag:
+        description: 'Manual mirror only: tag of an existing lamma release whose lamma.apk is copied to lamma-downloads (no build)'
+        required: false
+        default: ''
+      target_tag:
+        description: 'Manual mirror only: tag to create in lamma-downloads (created as a prerelease, never marked latest)'
+        required: false
+        default: ''
 
 # The build job only reads. The release job is the one place that gets write access,
 # and it never sees the signing secrets.
@@ -18,6 +27,7 @@ permissions:
 
 jobs:
   apk:
+    if: github.event_name != 'workflow_dispatch' || inputs.source_tag == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -172,3 +182,50 @@ jobs:
           gh release upload "${TAG}" out/lamma.apk \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber
+
+      # Publish the same file to the public lamma-downloads repo. This repository
+      # is going private, and the public download URL has to keep working.
+      # LAMMA_DOWNLOADS_TOKEN is a fine-grained token limited to lamma-downloads
+      # (contents write). It is only used in this step.
+      - name: Publish the same APK to lamma-downloads
+        env:
+          GH_TOKEN: ${{ secrets.LAMMA_DOWNLOADS_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          DEST: ahmedsaakr2007-arch/lamma-downloads
+        run: |
+          set -euo pipefail
+          if ! gh release view "${TAG}" --repo "${DEST}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${DEST}" \
+              --title "${TAG}" \
+              --notes "Lamma ${TAG}. Same lamma.apk as the release in the main repository, built from ${GITHUB_SHA}."
+          fi
+          gh release upload "${TAG}" out/lamma.apk --repo "${DEST}" --clobber
+          echo "published to ${DEST} ${TAG}: sha256 $(sha256sum out/lamma.apk | cut -d' ' -f1)" >> "${GITHUB_STEP_SUMMARY}"
+
+  mirror:
+    # Manual runs with a source_tag only. Copies an existing release asset, no build.
+    if: github.event_name == 'workflow_dispatch' && inputs.source_tag != '' && inputs.target_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Copy lamma.apk from a lamma release to lamma-downloads
+        env:
+          SRC_TOKEN: ${{ github.token }}
+          DST_TOKEN: ${{ secrets.LAMMA_DOWNLOADS_TOKEN }}
+          SRC_TAG: ${{ inputs.source_tag }}
+          DST_TAG: ${{ inputs.target_tag }}
+          DEST: ahmedsaakr2007-arch/lamma-downloads
+        run: |
+          set -euo pipefail
+          mkdir out
+          GH_TOKEN="${SRC_TOKEN}" gh release download "${SRC_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern lamma.apk --dir out
+          test -s out/lamma.apk
+          export GH_TOKEN="${DST_TOKEN}"
+          if ! gh release view "${DST_TAG}" --repo "${DEST}" >/dev/null 2>&1; then
+            gh release create "${DST_TAG}" --repo "${DEST}" --title "${DST_TAG}" \
+              --notes "Manual copy of lamma.apk from ${SRC_TAG}." --prerelease --latest=false
+          fi
+          gh release upload "${DST_TAG}" out/lamma.apk --repo "${DEST}" --clobber
+          echo "copied ${SRC_TAG} to ${DEST} ${DST_TAG}: sha256 $(sha256sum out/lamma.apk | cut -d' ' -f1), $(stat -c%s out/lamma.apk) bytes" >> "${GITHUB_STEP_SUMMARY}"
